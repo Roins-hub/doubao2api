@@ -207,6 +207,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	convKey := conversationKey(&req, raw)
 	st := s.getConv(convKey)
+	uk := newUUID()
+	agentKeyByConv.Store(convKey, uk)
 
 	body, err := doubao.BuildBody(&req, modelKey, doubao.BuildOptions{
 		BotID: s.cfg.WorkMode.BotID, ModeID: s.cfg.WorkMode.ModeID,
@@ -218,6 +220,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		DeviceName:      hostname(),
 		WorkMode:        s.cfg.WorkMode.Enabled,
 		ConversationID:  st.ConversationID,
+		UniqueKey:       uk,
 		Flatten:         s.cfg.Upstream.FlattenHistory,
 	})
 	if err != nil {
@@ -274,6 +277,12 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 // forward 单次转发；返回 (httpStatus, 是否可换号重试)。
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest,
 	body []byte, acct config.Account, convKey string, started time.Time) (int, bool) {
+
+	if s.agentBridgeEnabled() && req.Stream {
+		if st, ok := s.forwardAgentWithTools(w, r, req, body, acct, convKey, started); ok {
+			return st, false
+		}
+	}
 
 	target, err := s.buildURL(acct)
 	if err != nil {

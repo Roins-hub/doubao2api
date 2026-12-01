@@ -76,6 +76,11 @@ type Config struct {
 	ModelAliases map[string]string `json:"model_aliases"`
 	WorkMode     WorkMode          `json:"work_mode"`
 
+	// AgentBridge 把工作模式的 cmd_call 循环桥接成 OpenAI tool_calls（默认开启）
+	AgentBridge struct {
+		Enabled *bool `json:"enabled"`
+	} `json:"agent_bridge"`
+
 	QR struct {
 		Enabled  bool              `json:"enabled"`
 		GetURL   string            `json:"get_url"`

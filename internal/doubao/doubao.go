@@ -75,6 +75,7 @@ type BuildOptions struct {
 	ReasoningEffort string
 	MemoryProfile   string
 	TotalWindow     string
+	UniqueKey       string // 可选：外部指定 unique_key（agent 桥接用）
 	EnableSandbox   bool
 	Workspace       string
 	DeviceName      string
@@ -173,7 +174,7 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 		"answer_with_suggest":        false,
 		"agent_mode":                 boolToInt(o.WorkMode),
 		"need_deep_think":            10001,
-		"unique_key":                 uuid(),
+		"unique_key":                 firstNonEmpty(o.UniqueKey, uuid()),
 		"start_seq":                  0,
 		"need_create_conversation":   o.ConversationID == "",
 		"conversation_init_option":   map[string]any{"need_ack_conversation": true},
@@ -435,6 +436,15 @@ func lastMessage(req *ChatRequest) Msg {
 }
 
 func nowMillis() int64 { return time.Now().UnixMilli() }
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
 
 func mustJSONString(v any) string {
 	b, _ := json.Marshal(v)

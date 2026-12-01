@@ -334,4 +334,22 @@ Cookie 失效导致的失败**不是** 401 这种形态，而是上游错误（`
 
 > 另外：IDE 通常不会传 `metadata.conversation_id`，所以每轮请求都会在豆包客户端里新建一个会话。
 > 上下文不受影响（完整 `messages` 都会转发），只是客户端会话列表会比较乱；想复用会话可在请求里带同一个 `metadata.conversation_id`。
+## 八、官方 MCP connector 通道（比 tool_local 更干净）
 
+客户端代码与接口实测证实：豆包支持**个人 connector 接入外部 MCP 服务**。
+
+```
+POST /alice/office/skills/manage/connector/create_personal
+{"name":"dsh-bridge","description":"本地工具桥接",
+ "mcp_config":{"transport_type":2,"endpoint":"http://<host>:8850/mcp"}}
+→ {"data":{"connector":{"connector_id":"471206408706","enabled":true}},"code":0}
+```
+
+`transport_type`：`1`=STREAMABLE_HTTP，`2`=SSE_HTTP（3 会报 `connector config format illegal`）。
+还支持 `stdio_config{command,params,env}`（由客户端本地拉起进程）。
+更新用 `.../connector/update_personal`，会话级开关用
+`.../skills/connector/set_conversation_enabled`。
+
+网关因此内置 MCP server（`internal/server/mcp.go`，端点 `POST /mcp`）：
+`initialize` / `tools/list` / `tools/call`，工具 `Bash` / `Read` / `Write` / `List`，
+在 `work_mode.workspace` 下执行。注册成个人 connector 后模型可直接调用。

@@ -307,3 +307,31 @@ MIT
 > 现已改为自动解析：`GW_KEY` → 面板里已有的启用密钥 → 自动创建 `panel` 密钥，无需手工配置。
 
 Cookie 失效导致的失败**不是** 401 这种形态，而是上游错误（`upstream_error` / `empty_response`），处理方式是重新获取 Cookie。
+
+### 支持 function calling / tool calls 吗（接入 Cline、Roo Code 等 IDE）
+
+**不支持，目前只能文本对话。**
+
+实测（本机真机环境，请求带 `tools` + `tool_choice=auto`）：
+
+```json
+{"model":"deepseek-v4-flash","tools":[{"type":"function","function":{"name":"get_weather",...}}],"tool_choice":"auto"}
+→ {"choices":[{"finish_reason":"stop","message":{"content":"我来查一下郑州今天的天气…"}}]}
+```
+
+模型直接用自己的联网能力把答案写在 `content` 里，**没有 `tool_calls` 字段**，`finish_reason` 是 `stop` 而不是 `tool_calls`。
+网关不转发 `tools`，豆包工作模式也不返回 OpenAI 风格的函数调用——它内部是一套自带工具的 agent（联网/代码执行），协议不外露。
+
+表现：第三方 IDE 发完请求后一直在等 `tool_calls`，界面就"一直转"。
+
+三种可选做法：
+
+| 方案 | 说明 | 稳定性 |
+|---|---|---|
+| 提示词模拟函数调用 | 把 tools schema 注入 prompt，要求模型输出约定 JSON，网关解析成 `tool_calls` 流 | 取决于模型遵循度，需重试兜底 |
+| 换支持工具的模型/接口 | 用官方 OpenAI/Anthropic 等具备原生 function calling 的接口 | 高 |
+| 只用对话能力 | 在 IDE 里关掉 agent/工具模式，当纯聊天用 | 高 |
+
+> 另外：IDE 通常不会传 `metadata.conversation_id`，所以每轮请求都会在豆包客户端里新建一个会话。
+> 上下文不受影响（完整 `messages` 都会转发），只是客户端会话列表会比较乱；想复用会话可在请求里带同一个 `metadata.conversation_id`。
+

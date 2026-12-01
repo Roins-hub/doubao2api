@@ -66,10 +66,11 @@ var (
 	agentKeyByConv sync.Map
 )
 
-// agentBridgeEnabled 默认开启；显式配置 enabled=false 才关。
+// agentBridgeEnabled 默认关闭：联调通过前不影响普通对话。
+// 显式配置 "agent_bridge": {"enabled": true} 才启用。
 func (s *Server) agentBridgeEnabled() bool {
 	if s.cfg.AgentBridge.Enabled == nil {
-		return true
+		return false
 	}
 	return *s.cfg.AgentBridge.Enabled
 }

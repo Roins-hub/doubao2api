@@ -236,8 +236,10 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 				"local_skill_paths": []string{},
 			},
 			"client_env_id":     uuid(),
-			"sandbox_id":        "sandbox-" + uuid(),
+			"sandbox_id":        "deferred-sandbox-" + uuid(),
+			"workspace":         o.Workspace,
 			"sandbox_auth_type": 1,
+			"sandbox_env_id":    uuid(),
 		}
 		gtp := map[string]any{
 			"action":                   0,
@@ -263,6 +265,31 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 			"is_finish":                        "1",
 			"conversation_init_option":         `{"need_ack_conversation":true}`,
 			"commerce_credit_config_enable":    "0",
+		}
+		// 叠加：顶层 ext（实测字段值必须是字符串，否则上游报 710020202 common invalid param）
+		gtpTop := map[string]any{
+			"action":                 0,
+			"thread_local_message_id": []string{msgID},
+			"client_option":           clientOpt,
+			"runtime_type":            2,
+			"agent_task_param":        taskParam,
+			"project_id":              "",
+			"server_do_compare":       true,
+			"task_input_json": mustJSONString(map[string]any{
+				"agents_md":       map[string]any{"files": []any{}, "state": 2},
+				"schema_version":  1,
+				"home_dir":        homeDir(o.Workspace),
+				"project_context": map[string]any{},
+				"localConnectors": []any{},
+			}),
+		}
+		body["ext"] = map[string]any{
+			"general_task_param":            mustJSONString(gtpTop),
+			"use_deep_think":                "10001",
+			"agent_mode":                    "1",
+			"collection_id":                 "",
+			"is_finish":                     "1",
+			"commerce_credit_config_enable": "0",
 		}
 	}
 

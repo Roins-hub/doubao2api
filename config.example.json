@@ -165,5 +165,8 @@
       "memory_profile": "300k_230",
       "total_window_size": "300000"
     }
+  },
+  "agent_bridge": {
+    "enabled": true
   }
 }

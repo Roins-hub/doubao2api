@@ -69,11 +69,12 @@ var (
 	agentKeyByConv sync.Map
 )
 
-// agentBridgeEnabled 默认关闭：联调通过前不影响普通对话。
-// 显式配置 "agent_bridge": {"enabled": true} 才启用。
+// agentBridgeEnabled 默认开启（按需求）：把工作模式的 cmd_call 桥接成 OpenAI tool_calls。
+// 若上游不下发工具调用，会自动退化为普通文本对话，不影响原有行为。
+// 需要关闭时配置 "agent_bridge": {"enabled": false}。
 func (s *Server) agentBridgeEnabled() bool {
 	if s.cfg.AgentBridge.Enabled == nil {
-		return false
+		return true
 	}
 	return *s.cfg.AgentBridge.Enabled
 }

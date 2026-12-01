@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -212,9 +214,13 @@ func (s *Server) agentHandleCall(ctx context.Context, acct config.Account, sess 
 	return pendingCall{ToolCallID: id, Name: name, Input: input, MsgID: msgID}, true
 }
 
-// agentApplyWorkspace 处理 local.workspace.apply（确保目录/文件存在、追加写）。
+// agentApplyWorkspace 真正执行 local.workspace.apply：
+// 按 operations 在 workspace 根目录下落盘（ensure_dir / ensure_file / write_file）。
 func (s *Server) agentApplyWorkspace(ctx context.Context, acct config.Account, sess *agentSession, input string) {
 	var req struct {
+		Workspace struct {
+			Root string `json:"root"`
+		} `json:"workspace"`
 		Operations []struct {
 			Type    string `json:"type"`
 			Path    string `json:"path"`
@@ -223,14 +229,81 @@ func (s *Server) agentApplyWorkspace(ctx context.Context, acct config.Account, s
 		} `json:"operations"`
 	}
 	_ = json.Unmarshal([]byte(input), &req)
-	// v1：只回成功，不做真实落盘（工作区仅服务端记忆用途，不影响对话）
+
+	root := s.cfg.WorkMode.Workspace
+	if root == "" {
+		root = filepath.Join(os.TempDir(), "doubao-agent-workspace")
+	}
+	if req.Workspace.Root != "" && isAbsLike(req.Workspace.Root) {
+		root = req.Workspace.Root
+	}
+	_ = os.MkdirAll(root, 0o755)
+
+	applied, failed := 0, 0
+	var notes []string
+	for _, op := range req.Operations {
+		target := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(op.Path, "/")))
+		clean := filepath.Clean(target)
+		if !strings.HasPrefix(clean, filepath.Clean(root)) {
+			failed++
+			notes = append(notes, "deny:"+op.Path)
+			continue
+		}
+		var err error
+		switch op.Type {
+		case "ensure_dir":
+			err = os.MkdirAll(clean, 0o755)
+		case "ensure_file":
+			err = os.MkdirAll(filepath.Dir(clean), 0o755)
+			if err == nil {
+				var f *os.File
+				f, err = os.OpenFile(clean, os.O_CREATE, 0o644)
+				if f != nil {
+					f.Close()
+				}
+			}
+		case "write_file":
+			err = os.MkdirAll(filepath.Dir(clean), 0o755)
+			if err == nil {
+				flags := os.O_CREATE | os.O_WRONLY
+				if op.Mode == "append" {
+					flags |= os.O_APPEND
+				} else {
+					flags |= os.O_TRUNC
+				}
+				var f *os.File
+				f, err = os.OpenFile(clean, flags, 0o644)
+				if err == nil {
+					_, err = f.WriteString(op.Content)
+					f.Close()
+				}
+			}
+		case "remove_file", "remove_dir":
+			err = os.RemoveAll(clean)
+		default:
+			// 未知操作：忽略但不算失败
+		}
+		if err != nil {
+			failed++
+			notes = append(notes, "err:"+op.Type+":"+err.Error())
+			logf("agent_ws_err op=%s path=%s err=%v", op.Type, op.Path, err)
+		} else {
+			applied++
+		}
+	}
+
+	summary := fmt.Sprintf("applied=%d failed=%d", applied, failed)
+	if len(notes) > 0 {
+		summary += " " + strings.Join(notes, ";")
+	}
 	_ = s.agentUpload(ctx, acct, sess.SandboxID, map[string]any{
-		"id": "ws-" + shortHash(input), "name": "local.workspace.apply", "isError": false,
-		"content": []any{map[string]any{"type": "text", "text": "ok"}},
+		"id": "ws-" + shortHash(input), "name": "local.workspace.apply", "isError": failed > 0,
+		"content": []any{map[string]any{"type": "text", "text": summary}},
 		"structured_result": map[string]any{"data": map[string]any{
-			"applied": len(req.Operations),
+			"applied": applied, "failed": failed, "root": root,
 		}},
 	})
+	logf("agent_ws_apply applied=%d failed=%d root=%s", applied, failed, root)
 }
 
 // agentUploadResults 把 IDE 回传的 tool 消息写回豆包，然后清空 pending。
@@ -495,4 +568,12 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 		fl.Flush()
 	}
 	return http.StatusOK, true
+}
+
+// isAbsLike 判断路径是否形如绝对路径（Win 盘符或 / 开头）。
+func isAbsLike(p string) bool {
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	return len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
 }

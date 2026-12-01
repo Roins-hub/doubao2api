@@ -223,6 +223,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		WorkMode:        s.cfg.WorkMode.Enabled,
 		ConversationID:  st.ConversationID,
 		UniqueKey:       uk,
+		AgentTools:      s.agentBridgeEnabled(),
 		Flatten:         s.cfg.Upstream.FlattenHistory,
 	})
 	if err != nil {

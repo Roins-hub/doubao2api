@@ -76,6 +76,7 @@ type BuildOptions struct {
 	MemoryProfile   string
 	TotalWindow     string
 	UniqueKey       string // 可选：外部指定 unique_key（agent 桥接用）
+	AgentTools      bool   // 为 true 时在 task_input_json.localConnectors 声明本机工具
 	EnableSandbox   bool
 	Workspace       string
 	DeviceName      string
@@ -280,7 +281,7 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 				"home_dir":        homeDir(o.Workspace),
 				"project_context": map[string]any{},
 				"pwsh_version":    "7.6.4",
-				"localConnectors": []any{},
+				"localConnectors": localConnectors(o.AgentTools),
 			}),
 		}
 		body["ext"] = map[string]any{
@@ -555,4 +556,57 @@ func homeDir(workspace string) string {
 		return workspace[:i]
 	}
 	return ""
+}
+
+// localConnectorID 实测可用的 connector 标识（真实客户端声明本机工具时使用）。
+const localConnectorID = "404940288514"
+
+// localTool 一条 MCP 工具声明。
+type localTool struct {
+	Name         string
+	Description  string
+	InputSchema  string
+	Annotations  string
+}
+
+func toolDecl(name, desc, schema, annotations string) map[string]any {
+	m := map[string]any{
+		"name":        name,
+		"description": desc,
+		"inputSchema": schema,
+		"annotations": annotations,
+	}
+	return m
+}
+
+// localConnectors 生成 task_input_json.localConnectors：把"本客户端能执行哪些工具"告诉服务端。
+// 不声明时服务端不会下发 cmd_call（实测：空列表 → 模型只回文本）。
+func localConnectors(enabled bool) []any {
+	if !enabled {
+		return []any{}
+	}
+	tools := []any{
+		toolDecl("Bash", "执行 shell 命令，返回 stdout/stderr 与退出码",
+			`{"type":"object","properties":{"command":{"type":"string","description":"要执行的命令"},"description":{"type":"string"}},"required":["command"]}`,
+			`{"title":"执行命令","readOnlyHint":false,"destructiveHint":true}`),
+		toolDecl("Read", "读取本地文件，返回带行号的文本",
+			`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}`,
+			`{"title":"读取文件","readOnlyHint":true}`),
+		toolDecl("Write", "写入本地文件（覆盖或新建）",
+			`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`,
+			`{"title":"写入文件","readOnlyHint":false,"destructiveHint":true}`),
+		toolDecl("Edit", "按字符串替换修改文件",
+			`{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}`,
+			`{"title":"编辑文件","readOnlyHint":false}`),
+		toolDecl("Glob", "按 glob 查找文件",
+			`{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}`,
+			`{"title":"查找文件","readOnlyHint":true}`),
+		toolDecl("Grep", "按正则搜索文件内容",
+			`{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}`,
+			`{"title":"搜索内容","readOnlyHint":true}`),
+	}
+	return []any{map[string]any{
+		"connectorId":  localConnectorID,
+		"mcpToolsList": tools,
+	}}
 }

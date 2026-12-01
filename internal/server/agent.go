@@ -56,6 +56,7 @@ type agentSession struct {
 	ConvID    string        `json:"conv_id"`
 	Account   string        `json:"account"`
 	Pending   []pendingCall `json:"pending"`
+	NextSeq   int           `json:"next_seq"`
 	Updated   time.Time     `json:"updated"`
 }
 
@@ -293,13 +294,13 @@ func agentToolMessages(req any) map[string]string {
 	return out
 }
 
-// agentPoll 轮询 msg/ack，命中 IDE 工具或对话结束即返回。
-// 返回 (pending, 是否有工具待执行)。
+// agentPoll 轮询 msg/ack 抓 cmd_call。
+// 序号不一定连续，按窗口扫描；空响应不推进序号，避免跳过后续消息。
 func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agentSession,
 	done <-chan struct{}) (pendingCall, bool) {
 
-	// 消息序号：sandbox 内按 message:<seq> 递增，从 0 开始探测
-	for seq := 0; seq < 64; seq++ {
+	const window = 8
+	for {
 		select {
 		case <-ctx.Done():
 			return pendingCall{}, false
@@ -307,26 +308,33 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 			return pendingCall{}, false
 		default:
 		}
-		msgID := fmt.Sprintf("%s:%s:%s:message:%d", sess.AgentID, acct.DeviceID, "582478", seq)
-		calls, err := s.agentAck(ctx, acct, []string{msgID})
-		if seq < 3 || len(calls) > 0 {
-			logf("agent_ack seq=%d msg=%s calls=%d err=%v", seq, truncate(msgID, 60), len(calls), err)
+
+		base := sess.NextSeq
+		if base < 0 {
+			base = 0
 		}
+		ids := make([]string, 0, window)
+		for i := 0; i < window; i++ {
+			ids = append(ids, fmt.Sprintf("%s:%s:%s:message:%d", sess.AgentID, acct.DeviceID, "582478", base+i))
+		}
+		calls, err := s.agentAck(ctx, acct, ids)
 		if err != nil {
-			logf("agent_ack_err seq=%d err=%v", seq, err)
+			logf("agent_ack_err base=%d err=%v", base, err)
 			return pendingCall{}, false
 		}
+		if len(calls) == 0 {
+			time.Sleep(400 * time.Millisecond)
+			continue
+		}
+		logf("agent_ack_hit base=%d calls=%d", base, len(calls))
 		for _, call := range calls {
 			if p, stop := s.agentHandleCall(ctx, acct, sess, call); stop {
+				sess.NextSeq = base + window
 				return p, true
 			}
 		}
-		// 没拿到消息时稍等，给服务端产出时间
-		if len(calls) == 0 {
-			time.Sleep(600 * time.Millisecond)
-		}
+		sess.NextSeq = base + window
 	}
-	return pendingCall{}, false
 }
 
 

@@ -273,13 +273,13 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 			"client_option":           clientOpt,
 			"runtime_type":            2,
 			"agent_task_param":        taskParam,
-			"project_id":              "",
 			"server_do_compare":       true,
 			"task_input_json": mustJSONString(map[string]any{
 				"agents_md":       map[string]any{"files": []any{}, "state": 2},
 				"schema_version":  1,
 				"home_dir":        homeDir(o.Workspace),
 				"project_context": map[string]any{},
+				"pwsh_version":    "7.6.4",
 				"localConnectors": []any{},
 			}),
 		}
@@ -290,9 +290,49 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 			"collection_id":                 "",
 			"is_finish":                     "1",
 			"commerce_credit_config_enable": "0",
+			// 首轮特有：客户端会带这两个字段
+			"conversation_init_option": mustJSONString(map[string]any{
+				"project_id": "", "need_ack_conversation": true,
+			}),
+			"sub_conv_firstmet_type": "1",
 		}
 	}
 
+	// 补齐真实客户端首轮会带的缺省字段（缺了不影响文本，但 agent 循环可能要求）
+	optionDefaults := map[string]any{
+		"click_clear_context":         false,
+		"collect_id":                  "",
+		"connector_info_list":         []any{},
+		"disable_sse_cache":           false,
+		"edit_query_id":               []any{},
+		"from_suggest":                false,
+		"is_ai_playground":            false,
+		"is_audio":                    false,
+		"is_from_click_option":        false,
+		"is_from_click_softlink":      false,
+		"is_regen":                    false,
+		"is_replace":                  false,
+		"is_select_text":              false,
+		"message_from":                0,
+		"no_replace_for_regen":        false,
+		"queue_client_state":          map[string]any{"queue_enabled": true, "queue_is_empty": true, "queue_submit_mode": 2},
+		"recovery_option":             map[string]any{"is_recovery": false, "append_sse_event_scene": 0},
+		"regen_instruction":           "",
+		"regen_query_id":              []any{},
+		"related_deleted_message_ids": map[string]any{},
+		"resend_for_regen":            false,
+		"scene_type":                  0,
+		"select_text_action":          "",
+		"send_message_scene":          "",
+		"shared_app_id":               "",
+		"shared_app_name":             "",
+		"tts_switch":                  false,
+	}
+	for k, v := range optionDefaults {
+		if _, ok := opt[k]; !ok {
+			opt[k] = v
+		}
+	}
 	body["option"] = opt
 	body["user_context"] = []any{}
 	if _, ok := opt["ext"]; !ok {

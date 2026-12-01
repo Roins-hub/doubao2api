@@ -218,6 +218,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		EnableSandbox:   s.cfg.WorkMode.EnableSandbox,
 		Workspace:       s.cfg.WorkMode.Workspace,
 		DeviceName:      hostname(),
+		LocalAppID:      "582478",
+		LocalDeviceID:   s.firstDeviceID(),
 		WorkMode:        s.cfg.WorkMode.Enabled,
 		ConversationID:  st.ConversationID,
 		UniqueKey:       uk,
@@ -516,6 +518,18 @@ func (s *Server) buildURL(acct config.Account) (string, error) {
 }
 
 // pickKey 粘性优先 + 池策略。
+// firstDeviceID 取任一账号的 device_id（请求体 agent_task_param.local_device_id 需要）
+func (s *Server) firstDeviceID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.accs {
+		if a.DeviceID != "" {
+			return a.DeviceID
+		}
+	}
+	return ""
+}
+
 func (s *Server) pickKey(conv string, large bool, tried map[string]bool) *pool.Handle {
 	if name, ok := s.pool.ResolveSticky(conv); ok && !tried[name] {
 		if h := s.pool.PickBySticky(name, large); h != nil {

@@ -89,6 +89,9 @@ func New(cfg *config.Config) *Server {
 	s.mux.HandleFunc("DELETE /admin/keys", s.withAuth(s.adminDeleteKey))
 	s.mux.HandleFunc("GET /admin/usage", s.withAuth(s.adminUsage))
 	s.mux.HandleFunc("POST /admin/reload", s.withAuth(s.adminReload))
+	// MCP server（供豆包「个人 connector」接入；无需密钥，由上游回调）
+	s.mux.HandleFunc("POST /mcp", s.mcpHandler)
+	s.mux.HandleFunc("GET /mcp", s.mcpHandler)
 	s.mux.HandleFunc("POST /admin/cookie", s.withAuth(s.adminSetCookie))
 	s.mux.HandleFunc("DELETE /admin/accounts", s.withAuth(s.adminDelete))
 	s.mux.HandleFunc("POST /admin/accounts/qr", s.withAuth(s.qrStart))

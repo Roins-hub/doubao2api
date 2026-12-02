@@ -353,3 +353,61 @@ POST /alice/office/skills/manage/connector/create_personal
 网关因此内置 MCP server（`internal/server/mcp.go`，端点 `POST /mcp`）：
 `initialize` / `tools/list` / `tools/call`，工具 `Bash` / `Read` / `Write` / `List`，
 在 `work_mode.workspace` 下执行。注册成个人 connector 后模型可直接调用。
+
+## 工具调用接入
+
+豆包工作模式本身是「云端规划 + 本地执行」的 agent：服务端下发 `cmd_call`，客户端执行后回传。
+第三方客户端要拿到工具调用，有两条路。
+
+### 路线 A：MCP（推荐，工具真的会执行）
+
+网关内置 MCP server，端点 `POST /mcp`，工具为 `Bash` / `Read` / `Write` / `List`，
+在 `work_mode.workspace` 下执行。
+
+在支持 MCP 的客户端（DSH / Claude Desktop / Cursor 等）里配置：
+
+```jsonc
+// 方式 1：stdio（客户端只支持命令行启动时用，脚本在仓库 scripts/ 下）
+{
+  "mcpServers": {
+    "doubao-bridge": {
+      "command": "python",
+      "args": ["<仓库路径>/scripts/mcp_stdio_bridge.py"]
+    }
+  }
+}
+
+// 方式 2：直接连 HTTP 端点
+{
+  "mcpServers": {
+    "doubao-bridge": { "url": "http://127.0.0.1:8850/mcp" }
+  }
+}
+```
+
+也可以把它注册成豆包自己的「个人 connector」，让豆包直接调用：
+
+```
+POST /alice/office/skills/manage/connector/create_personal
+{"name":"my-bridge","description":"本地工具桥接",
+ "mcp_config":{"transport_type":2,"endpoint":"http://<地址>:8850/mcp"}}
+```
+
+`transport_type`：`1`=STREAMABLE_HTTP，`2`=SSE_HTTP。
+
+### 路线 B：agent_bridge（把 cmd_call 桥接成 OpenAI tool_calls）
+
+默认开启（`"agent_bridge": {"enabled": false}` 可关）。链路：
+
+```
+chat/completion → msg/ack 取 cmd_call → 本地执行 → upload_tool_call_result → msg/complete
+```
+
+已打通：`msg/ack` 窗口轮询、`local.workspace.apply` 真实落盘并回传。
+未完成：`Bash`/`Read` 等 IDE 工具尚未被模型选中（工具声明需挂在自有 connector 下）。
+
+### 注意：工作模式的"本地文件"是沙箱
+
+实测让模型"在桌面新建 hello.txt"，它描述的是**豆包沙箱内的影子文件**，真实桌面文件并不会按它说的写入。
+要操作真实文件必须走路线 A（MCP）。
+

@@ -374,6 +374,7 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 	done <-chan struct{}) (pendingCall, bool) {
 
 	const window = 8
+	errs := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -393,9 +394,16 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 		}
 		calls, err := s.agentAck(ctx, acct, ids)
 		if err != nil {
-			logf("agent_ack_err base=%d err=%v", base, err)
-			return pendingCall{}, false
+			errs++
+			logf("agent_ack_err base=%d n=%d err=%v", base, errs, err)
+			if errs >= 5 {
+				logf("agent_ack_giveup base=%d", base)
+				return pendingCall{}, false
+			}
+			time.Sleep(300 * time.Millisecond)
+			continue
 		}
+		errs = 0
 		if len(calls) == 0 {
 			time.Sleep(400 * time.Millisecond)
 			continue

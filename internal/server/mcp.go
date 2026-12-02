@@ -95,6 +95,12 @@ func (s *Server) mcpHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 
+	var peek struct {
+		Name string `json:"name"`
+	}
+	_ = json.Unmarshal(req.Params, &peek)
+	logf("mcp_rpc method=%s tool=%s", req.Method, peek.Name)
+
 	switch req.Method {
 	case "initialize":
 		writeJSON(w, http.StatusOK, rpcResp{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{

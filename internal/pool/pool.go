@@ -154,6 +154,20 @@ func (p *Pool) Pick(tried map[string]bool, large bool) *Handle {
 	if len(cands) == 0 {
 		return nil
 	}
+	// 先按在途请求数过滤：只在当前最闲的一档里挑，避免并发都压到同一个账号
+	minIn := cands[0].e.inFlight
+	for _, c := range cands[1:] {
+		if c.e.inFlight < minIn {
+			minIn = c.e.inFlight
+		}
+	}
+	least := cands[:0]
+	for _, c := range cands {
+		if c.e.inFlight == minIn {
+			least = append(least, c)
+		}
+	}
+	cands = least
 	// 取闲置最久的前若干个，再在其中随机，避免所有并发都撞同一个 key
 	if len(cands) > 5 {
 		// 简单选择排序取 top5
@@ -204,6 +218,39 @@ func (p *Pool) NoteLarge(name string) {
 	if e, ok := p.byName[name]; ok {
 		e.largeUse = append(e.largeUse, time.Now())
 	}
+}
+
+// Acquire 标记某账号开始承接一条请求（在途 +1），与 Release 成对调用。
+func (p *Pool) Acquire(name string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byName[name]; ok {
+		e.inFlight++
+	}
+}
+
+// Release 标记某账号的一条请求结束（在途 -1）。
+func (p *Pool) Release(name string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byName[name]; ok && e.inFlight > 0 {
+		e.inFlight--
+	}
+}
+
+// Enable 解除停用并清空失败/冷却状态（Cookie 更新或人工恢复时调用）。
+func (p *Pool) Enable(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byName[name]
+	if !ok {
+		return false
+	}
+	e.disabled = false
+	e.reason = ""
+	e.fails = 0
+	e.coolUntil = time.Time{}
+	return true
 }
 
 // NoteSuccess 记录成功（用于观测）。

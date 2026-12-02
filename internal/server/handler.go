@@ -4,20 +4,23 @@ package server
 import (
 	"bytes"
 	"context"
-	"net"
-	"crypto/subtle"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"doubao2api/internal/config"
 	"doubao2api/internal/doubao"
@@ -25,46 +28,55 @@ import (
 )
 
 const maxBodyBytes = 32 << 20
+const convTTL = 24 * time.Hour
 
 type convState struct {
 	ConversationID string
 	SectionID      string
+	Account        string // 豆包会话归属账号，换号必须新建会话
 	at             time.Time
 }
 
 // Server 网关主体。
 type Server struct {
-	cfg  *config.Config
-	pool *pool.Pool
-	mux  *http.ServeMux
-	acl  [][]byte
-	http *http.Client
-	accs map[string]config.Account
+	cfg    *config.Config
+	pool   *pool.Pool
+	mux    *http.ServeMux
+	http   *http.Client // 短请求（额度 / 签到 / 扫码 / tool_local）
+	stream *http.Client // 对话流：只限制首包响应超时，不截断长回答
+	accs   map[string]config.Account
 
-	mu    sync.Mutex
-	convs map[string]convState
-	upAt  time.Time
+	mu       sync.Mutex // 保护 accs / fromFile / convs
+	fromFile map[string]bool
+	convs    map[string]convState
+	upAt     time.Time
+}
+
+func newTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        50,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
 }
 
 // New 构造服务。
 func New(cfg *config.Config) *Server {
+	timeout := time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
+	st := newTransport()
+	st.ResponseHeaderTimeout = timeout
 	s := &Server{
-		cfg:  cfg,
-		pool: pool.New(cfg.PoolOptions()),
-		mux:  http.NewServeMux(),
-		accs: map[string]config.Account{},
-		convs: map[string]convState{},
-		upAt: time.Now(),
-		http: &http.Client{
-			Timeout: time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second,
-			Transport: &http.Transport{
-				Proxy:               http.ProxyFromEnvironment,
-				MaxIdleConns:        50,
-				MaxIdleConnsPerHost: 16,
-				IdleConnTimeout:     90 * time.Second,
-				ForceAttemptHTTP2:   true,
-			},
-		},
+		cfg:      cfg,
+		pool:     pool.New(cfg.PoolOptions()),
+		mux:      http.NewServeMux(),
+		accs:     map[string]config.Account{},
+		fromFile: map[string]bool{},
+		convs:    map[string]convState{},
+		upAt:     time.Now(),
+		http:     &http.Client{Timeout: timeout, Transport: newTransport()},
+		stream:   &http.Client{Transport: st},
 	}
 	for _, a := range cfg.Accounts {
 		s.accs[a.Name] = a
@@ -89,10 +101,11 @@ func New(cfg *config.Config) *Server {
 	s.mux.HandleFunc("DELETE /admin/keys", s.withAuth(s.adminDeleteKey))
 	s.mux.HandleFunc("GET /admin/usage", s.withAuth(s.adminUsage))
 	s.mux.HandleFunc("POST /admin/reload", s.withAuth(s.adminReload))
-	// MCP server（供豆包「个人 connector」接入；无需密钥，由上游回调）
+	// MCP server（供豆包「个人 connector」接入；默认仅回环或需 mcp.token）
 	s.mux.HandleFunc("POST /mcp", s.mcpHandler)
 	s.mux.HandleFunc("GET /mcp", s.mcpHandler)
 	s.mux.HandleFunc("POST /admin/cookie", s.withAuth(s.adminSetCookie))
+	s.mux.HandleFunc("POST /admin/accounts/enable", s.withAuth(s.adminEnable))
 	s.mux.HandleFunc("DELETE /admin/accounts", s.withAuth(s.adminDelete))
 	s.mux.HandleFunc("POST /admin/accounts/qr", s.withAuth(s.qrStart))
 	s.mux.HandleFunc("GET /admin/accounts/qr", s.withAuth(s.qrPoll))
@@ -141,9 +154,12 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// bearerToken 从 Authorization / x-api-key 取令牌。
+// bearerToken 从 Authorization（Bearer 大小写不敏感）/ x-api-key 取令牌。
 func bearerToken(r *http.Request) string {
-	t := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	t := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(t) >= 7 && strings.EqualFold(t[:7], "bearer ") {
+		t = strings.TrimSpace(t[7:])
+	}
 	if t == "" {
 		t = strings.TrimSpace(r.Header.Get("x-api-key"))
 	}
@@ -163,12 +179,24 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) modelEnabled(name string) bool {
+	if s.cfg.ModelParams == nil {
+		return true
+	}
+	if p, ok := s.cfg.ModelParams[name]; ok && p.Enabled != nil {
+		return *p.Enabled
+	}
+	return true
+}
+
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	list := s.cfg.ModelList()
 	data := make([]map[string]any, 0, len(list))
 	for _, m := range list {
+		if !s.modelEnabled(m) {
+			continue
+		}
 		item := map[string]any{"id": m, "object": "model", "created": s.upAt.Unix(), "owned_by": "doubao"}
-		// 带上上下文窗口：优先 model_params，其次全局 work_mode
 		win := s.cfg.WorkMode.TotalWindow
 		if mp, ok := s.cfg.ModelParams[m]; ok && mp.TotalWindowSize != "" {
 			win = mp.TotalWindowSize
@@ -182,23 +210,19 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
-// chatCompletions 主入口。
-func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
-	started := time.Now()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "读取请求体失败: "+err.Error(), "bad_body", "invalid_request_error")
-		return
+// estimateTokens 按输出字符 ÷1.7 估算 token。
+func estimateTokens(s string) int {
+	if s == "" {
+		return 0
 	}
-	var req doubao.ChatRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error(), "bad_json", "invalid_request_error")
-		return
+	n := int(float64(utf8.RuneCountInString(s))/1.7 + 0.5)
+	if n < 1 {
+		return 1
 	}
+	return n
+}
 
-	modelKey := s.cfg.ResolveModel(req.Model)
-	effortOverride := strings.TrimSpace(req.ReasoningEffort)
-	// 不同模型上下文窗口不同：优先用 model_params，其次全局 work_mode
+func (s *Server) buildChatBody(req *doubao.ChatRequest, modelKey, effort, convID, uk string, acct config.Account) ([]byte, error) {
 	memProfile, winSize := s.cfg.WorkMode.MemoryProfile, s.cfg.WorkMode.TotalWindow
 	if mp, ok := s.modelParamFor(req.Model, modelKey); ok {
 		if mp.MemoryProfile != "" {
@@ -208,33 +232,65 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			winSize = mp.TotalWindowSize
 		}
 	}
-	convKey := conversationKey(&req, raw)
-	st := s.getConv(convKey)
-	uk := newUUID()
-	agentKeyByConv.Store(convKey, uk)
-
-	body, err := doubao.BuildBody(&req, modelKey, doubao.BuildOptions{
-		BotID: s.cfg.WorkMode.BotID, ModeID: s.cfg.WorkMode.ModeID,
-		ReasoningEffort: effortOr(effortOverride, s.cfg.WorkMode.ReasoningEffort),
+	devID := acct.DeviceID
+	if devID == "" {
+		devID = s.firstDeviceID()
+	}
+	return doubao.BuildBody(req, modelKey, doubao.BuildOptions{
+		BotID:           s.cfg.WorkMode.BotID,
+		ModeID:          s.cfg.WorkMode.ModeID,
+		ReasoningEffort: effort,
 		MemoryProfile:   memProfile,
 		TotalWindow:     winSize,
 		EnableSandbox:   s.cfg.WorkMode.EnableSandbox,
 		Workspace:       s.cfg.WorkMode.Workspace,
 		DeviceName:      hostname(),
-		LocalAppID:      "582478",
-		LocalDeviceID:   s.firstDeviceID(),
+		LocalAppID:      firstNonEmpty(acct.LocalAppID, "582478"),
+		LocalDeviceID:   devID,
 		WorkMode:        s.cfg.WorkMode.Enabled,
-		ConversationID:  st.ConversationID,
+		ConversationID:  convID,
 		UniqueKey:       uk,
 		AgentTools:      s.agentBridgeEnabled(),
 		Flatten:         s.cfg.Upstream.FlattenHistory,
 	})
+}
+
+// chatCompletions 主入口。
+func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求体超过 32MB 上限", "request_too_large", "invalid_request_error")
+		} else {
+			writeErr(w, http.StatusBadRequest, "读取请求体失败: "+err.Error(), "bad_body", "invalid_request_error")
+		}
+		return
+	}
+	var req doubao.ChatRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error(), "bad_json", "invalid_request_error")
+		return
+	}
+	if req.Model == "" {
+		req.Model = s.cfg.DefaultModel
+	}
+	modelKey := s.cfg.ResolveModel(req.Model)
+	effort := effortOr(normalizeEffort(req.ReasoningEffort), s.cfg.WorkMode.ReasoningEffort)
+
+	convKey := conversationKey(&req, raw)
+	st := s.getConv(convKey)
+
+	// 先校验请求体合法性，避免参数错误时被吞成 503
+	probeBody, err := s.buildChatBody(&req, modelKey, effort, "", "probe", config.Account{})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 		return
 	}
 
-	large := s.cfg.Pool.LargeRequestBytes > 0 && len(body) >= s.cfg.Pool.LargeRequestBytes
+	large := s.cfg.Pool.LargeRequestBytes > 0 && len(probeBody) >= s.cfg.Pool.LargeRequestBytes
 	maxAttempts := s.pool.Len()
 	if maxAttempts > 3 {
 		maxAttempts = 3
@@ -243,24 +299,41 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	lastMsg := ""
 
 	for i := 0; i < maxAttempts; i++ {
-		h := s.pickKey(convKey, large, tried)
+		h := s.pickKey(convKey, st.Account, large, tried)
 		if h == nil {
 			break
 		}
 		name := h.Name()
 		tried[name] = true
-		if large {
-			s.pool.NoteLarge(name)
-		}
-		acct, ok := s.accs[name]
+		acct, ok := s.account(name)
 		if !ok {
 			s.pool.NoteAuthFailure(name, "account missing")
 			continue
 		}
+		if large {
+			s.pool.NoteLarge(name)
+		}
 
-		status, retry := s.forward(w, r, &req, body, acct, convKey, started)
-		if status == 0 && retry {
-			continue
+		// 只有命中创建该会话的原账号时才复用 conversation_id；换号必须新建会话并压平历史
+		convID := ""
+		if st.ConversationID != "" && (st.Account == "" || st.Account == acct.Name) {
+			convID = st.ConversationID
+		}
+		uk := newUUID()
+		agentKeyByConv.Store(convKey, uk)
+
+		body, err := s.buildChatBody(&req, modelKey, effort, convID, uk, acct)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
+			return
+		}
+
+		s.pool.Acquire(name)
+		status, retry, errMsg := s.forward(w, r, &req, body, acct, convKey, uk, started)
+		s.pool.Release(name)
+
+		if errMsg != "" {
+			lastMsg = errMsg
 		}
 		if status == http.StatusOK {
 			s.pool.NoteSuccess(name)
@@ -280,24 +353,16 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	writeErr(w, http.StatusServiceUnavailable, lastMsg, "no_available_account", "api_error")
 }
 
-// forward 单次转发；返回 (httpStatus, 是否可换号重试)。
-func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest,
-	body []byte, acct config.Account, convKey string, started time.Time) (int, bool) {
-
-	if s.agentBridgeEnabled() && req.Stream {
-		if st, ok := s.forwardAgentWithTools(w, r, req, body, acct, convKey, started); ok {
-			return st, false
-		}
-	}
-
+// doUpstreamPost 发向上游 /chat/completion 并统一做错误分级（401/403 停用、429 冷却、5xx 短冷却）。
+func (s *Server) doUpstreamPost(ctx context.Context, w http.ResponseWriter, body []byte, acct config.Account) (*http.Response, int, bool, string) {
 	target, err := s.buildURL(acct)
 	if err != nil {
 		logf("build_url_error acct=%s err=%v", acct.Name, err)
-		return 0, true
+		return nil, 0, true, "构造上游 URL 失败: " + err.Error()
 	}
-	hreq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(body))
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		return 0, true
+		return nil, 0, true, err.Error()
 	}
 	hreq.Header.Set("Content-Type", "application/json")
 	hreq.Header.Set("Accept", "*/*")
@@ -308,37 +373,57 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.Cha
 	hreq.Header.Set("Referer", "https://www.doubao.com/")
 	hreq.Header.Set("Cookie", acct.Cookie)
 
-	resp, err := s.http.Do(hreq)
+	resp, err := s.stream.Do(hreq)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, false, ""
+		}
 		logf("net_error acct=%s err=%v", acct.Name, err)
 		s.pool.NoteOverload(acct.Name)
-		return 0, true
+		return nil, 0, true, "上游连接失败: " + err.Error()
 	}
-	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
 		msg := strings.TrimSpace(string(raw))
 		logf("upstream_error acct=%s status=%d body=%s", acct.Name, resp.StatusCode, truncate(msg, 200))
 		switch {
 		case resp.StatusCode == 401 || resp.StatusCode == 403:
-			s.pool.NoteAuthFailure(acct.Name, msg)
-			return 0, true
+			s.pool.NoteAuthFailure(acct.Name, truncate(msg, 120))
+			return nil, 0, true, fmt.Sprintf("账号 %s 鉴权失败 (HTTP %d)", acct.Name, resp.StatusCode)
 		case resp.StatusCode == 429:
 			s.pool.NoteRateLimit(acct.Name, parseRetryAfter(resp.Header.Get("Retry-After")))
-			return 0, true
+			return nil, 0, true, fmt.Sprintf("账号 %s 触发限流 (HTTP 429)", acct.Name)
 		case resp.StatusCode >= 500:
 			s.pool.NoteOverload(acct.Name)
-			return 0, true
+			return nil, 0, true, fmt.Sprintf("上游服务异常 (HTTP %d)", resp.StatusCode)
 		}
 		writeErr(w, resp.StatusCode, msg, "upstream_error", "api_error")
-		return resp.StatusCode, false
+		return nil, resp.StatusCode, false, msg
+	}
+	return resp, http.StatusOK, false, ""
+}
+
+// forward 单次转发；返回 (httpStatus, 是否可换号重试, 错误摘要)。
+func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest,
+	body []byte, acct config.Account, convKey, uk string, started time.Time) (int, bool, string) {
+
+	if s.agentBridgeEnabled() && req.Stream {
+		return s.forwardAgentWithTools(w, r, req, body, acct, convKey, uk, started)
 	}
 
-	if req.Stream {
-		return s.streamOut(w, r, resp.Body, convKey, acct.Name, req.Model, started)
+	resp, st, retry, errMsg := s.doUpstreamPost(r.Context(), w, body, acct)
+	if resp == nil {
+		return st, retry, errMsg
 	}
-	return s.wholeOut(w, r, resp.Body, convKey, req, acct.Name, started)
+	defer resp.Body.Close()
+
+	if req.Stream {
+		code, rt := s.streamOut(w, r, resp.Body, convKey, acct.Name, req.Model, started)
+		return code, rt, ""
+	}
+	code, rt := s.wholeOut(w, r, resp.Body, convKey, req, acct.Name, started)
+	return code, rt, ""
 }
 
 // sink 把 SSE 事件转发到 channel。
@@ -357,17 +442,22 @@ type ev struct {
 	brief   string
 }
 
-const (evText = iota + 1; evReason; evConv; evFinish)
+const (
+	evText = iota + 1
+	evReason
+	evConv
+	evFinish
+)
 
-func (s *sink) OnText(t string)  { s.final.WriteString(t); s.ch <- ev{kind: evText, text: t} }
-func (s *sink) OnReasoning(t string) { s.reason.WriteString(t); s.ch <- ev{kind: evReason, text: t} }
-func (s *sink) OnConversation(c, sec string) { s.ch <- ev{kind: evConv, conv: c, section: sec} }
+func (s *sink) OnText(t string)                    { s.final.WriteString(t); s.ch <- ev{kind: evText, text: t} }
+func (s *sink) OnReasoning(t string)               { s.reason.WriteString(t); s.ch <- ev{kind: evReason, text: t} }
+func (s *sink) OnConversation(c, sec string)       { s.ch <- ev{kind: evConv, conv: c, section: sec} }
 func (s *sink) OnFinish(endType int, brief string) { s.ch <- ev{kind: evFinish, endType: endType, brief: brief} }
 
 // streamOut 流式输出。
 func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct, model string, started time.Time) (int, bool) {
 	hdr := w.Header()
-	hdr.Set("Content-Type", "text/event-stream")
+	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
 	hdr.Set("Cache-Control", "no-cache")
 	hdr.Set("Connection", "keep-alive")
 	hdr.Set("X-Accel-Buffering", "no")
@@ -382,7 +472,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 		}
 	}()
 
-	id := "chatcmpl-" + shortHash(convKey)
+	id := "chatcmpl-" + shortHash(convKey+newUUID())
 	created := time.Now().Unix()
 	hb := time.Duration(s.cfg.Upstream.HeartbeatSeconds) * time.Second
 	ticker := time.NewTicker(hb)
@@ -404,46 +494,54 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 			}
 		case e, ok := <-sk.ch:
 			if !ok {
-				// 收尾
 				if !wrote && sk.final.Len() == 0 {
-					writeChunk(w, fl, id, created, map[string]any{"content": "(空响应)"}, nil)
+					writeChunkModel(w, fl, id, created, model, map[string]any{"content": "(空响应)"}, nil)
 				}
-				writeChunk(w, fl, id, created, map[string]any{}, &finishReason)
+				writeChunkModel(w, fl, id, created, model, map[string]any{}, &finishReason)
 				_, _ = io.WriteString(w, "data: [DONE]\n\n")
 				if fl != nil {
 					fl.Flush()
 				}
-				logf("ok acct=%s stream=true latency=%s chars=%d", acct, time.Since(started).Round(time.Millisecond), sk.final.Len())
-				s.recordUsage(apiKeyFrom(r.Context()), model, sk.final.Len(), http.StatusOK, int(time.Since(started)/time.Millisecond))
+				chars := utf8.RuneCountInString(sk.final.String())
+				logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct, model, time.Since(started).Round(time.Millisecond), chars)
+				s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(started)/time.Millisecond))
 				return http.StatusOK, false
 			}
 			switch e.kind {
 			case evText:
 				wrote = true
-				writeChunk(w, fl, id, created, map[string]any{"content": e.text}, nil)
+				writeChunkModel(w, fl, id, created, model, map[string]any{"content": e.text}, nil)
 			case evReason:
-				writeChunk(w, fl, id, created, map[string]any{"reasoning_content": e.text}, nil)
+				writeChunkModel(w, fl, id, created, model, map[string]any{"reasoning_content": e.text}, nil)
 			case evConv:
-				s.setConv(convKey, e.conv, e.section)
+				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
-				if e.endType != 1 && sk.final.Len() == 0 && e.brief != "" {
+				// 无 CHUNK_DELTA 正文时用 SSE_REPLY_END.brief 兜底
+				if e.brief != "" && !wrote && sk.final.Len() == 0 {
 					wrote = true
-					writeChunk(w, fl, id, created, map[string]any{"content": e.brief}, nil)
-				}
-				if e.endType != 1 && sk.final.Len() == 0 {
-					finishReason = "stop"
+					sk.final.WriteString(e.brief)
+					writeChunkModel(w, fl, id, created, model, map[string]any{"content": e.brief}, nil)
 				}
 			}
 		}
 	}
 }
 
-// wholeOut 非流式输出。
+// wholeOut 非流式输出（保留 SSE_ACK 会话复用、输出 reasoning_content 与估算 usage）。
 func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, req *doubao.ChatRequest, acct string, started time.Time) (int, bool) {
 	sk := &sink{ch: make(chan ev, 256)}
+	var briefFallback string
 	done := make(chan struct{})
 	go func() {
-		for range sk.ch { /* 丢弃，只累积 */
+		for e := range sk.ch {
+			switch e.kind {
+			case evConv:
+				s.setConv(convKey, e.conv, e.section, acct)
+			case evFinish:
+				if e.brief != "" && briefFallback == "" {
+					briefFallback = e.brief
+				}
+			}
 		}
 		close(done)
 	}()
@@ -456,26 +554,42 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 	}
 	text := sk.final.String()
 	if text == "" {
+		text = briefFallback
+	}
+	reasoning := sk.reason.String()
+	if text == "" && reasoning == "" {
 		writeErr(w, http.StatusBadGateway, "上游没有返回内容", "empty_response", "api_error")
 		return http.StatusBadGateway, false
 	}
+	msg := map[string]any{"role": "assistant", "content": text}
+	if reasoning != "" {
+		msg["reasoning_content"] = reasoning
+	}
+	promptTok := 0
+	for _, m := range req.Messages {
+		promptTok += estimateTokens(m.Text())
+	}
+	compTok := estimateTokens(text + reasoning)
 	resp := map[string]any{
-		"id":      "chatcmpl-" + shortHash(convKey),
+		"id":      "chatcmpl-" + shortHash(convKey+newUUID()),
 		"object":  "chat.completion",
 		"created": time.Now().Unix(),
 		"model":   req.Model,
 		"choices": []any{map[string]any{
 			"index":         0,
-			"message":       map[string]any{"role": "assistant", "content": text},
+			"message":       msg,
 			"finish_reason": "stop",
 		}},
 		"usage": map[string]any{
-			"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+			"prompt_tokens":     promptTok,
+			"completion_tokens": compTok,
+			"total_tokens":      promptTok + compTok,
 		},
 	}
 	writeJSON(w, http.StatusOK, resp)
-	logf("ok acct=%s stream=false latency=%s chars=%d", acct, time.Since(started).Round(time.Millisecond), len(text))
-	s.recordUsage(apiKeyFrom(r.Context()), req.Model, len(text), http.StatusOK, int(time.Since(started)/time.Millisecond))
+	chars := utf8.RuneCountInString(text)
+	logf("ok acct=%s model=%s stream=false latency=%s chars=%d", acct, req.Model, time.Since(started).Round(time.Millisecond), chars)
+	s.recordUsage(apiKeyFrom(r.Context()), req.Model, chars, http.StatusOK, int(time.Since(started)/time.Millisecond))
 	return http.StatusOK, false
 }
 
@@ -521,8 +635,15 @@ func (s *Server) buildURL(acct config.Account) (string, error) {
 	return u.String(), nil
 }
 
-// pickKey 粘性优先 + 池策略。
-// firstDeviceID 取任一账号的 device_id（请求体 agent_task_param.local_device_id 需要）
+// account 加锁读取账号，避免热更新时并发读写 map 触发运行时崩溃。
+func (s *Server) account(name string) (config.Account, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.accs[name]
+	return a, ok
+}
+
+// firstDeviceID 取任一账号的 device_id（请求体 agent_task_param.local_device_id 兜底）。
 func (s *Server) firstDeviceID() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -534,7 +655,13 @@ func (s *Server) firstDeviceID() string {
 	return ""
 }
 
-func (s *Server) pickKey(conv string, large bool, tried map[string]bool) *pool.Handle {
+// pickKey 会话归属账号 → 粘性账号 → 池策略（最少在途 + 最久未用）。
+func (s *Server) pickKey(conv, preferred string, large bool, tried map[string]bool) *pool.Handle {
+	if preferred != "" && !tried[preferred] {
+		if h := s.pool.PickBySticky(preferred, large); h != nil {
+			return h
+		}
+	}
 	if name, ok := s.pool.ResolveSticky(conv); ok && !tried[name] {
 		if h := s.pool.PickBySticky(name, large); h != nil {
 			return h
@@ -546,18 +673,26 @@ func (s *Server) pickKey(conv string, large bool, tried map[string]bool) *pool.H
 
 // 会话状态
 func (s *Server) getConv(k string) convState {
+	if k == "" {
+		return convState{}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.convs[k]
+	st, ok := s.convs[k]
+	if ok && time.Since(st.at) > convTTL {
+		delete(s.convs, k)
+		return convState{}
+	}
+	return st
 }
 
-func (s *Server) setConv(k, conv, section string) {
+func (s *Server) setConv(k, conv, section, account string) {
 	if k == "" || conv == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.convs[k] = convState{ConversationID: conv, SectionID: section, at: time.Now()}
+	s.convs[k] = convState{ConversationID: conv, SectionID: section, Account: account, at: time.Now()}
 	if len(s.convs) > 5000 {
 		for key, v := range s.convs {
 			if time.Since(v.at) > time.Hour {
@@ -569,9 +704,9 @@ func (s *Server) setConv(k, conv, section string) {
 
 // ---------- 输出辅助 ----------
 
-func writeChunk(w http.ResponseWriter, fl http.Flusher, id string, created int64, delta map[string]any, finish *string) {
+func writeChunkModel(w http.ResponseWriter, fl http.Flusher, id string, created int64, model string, delta map[string]any, finish *string) {
 	chunk := map[string]any{
-		"id": id, "object": "chat.completion.chunk", "created": created,
+		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 		"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
 	}
 	b, _ := json.Marshal(chunk)
@@ -598,23 +733,17 @@ func shortHash(s string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
+// newUUID 密码学随机 UUIDv4（修复时间戳移位在并发下重复的问题）。
 func newUUID() string {
 	var b [16]byte
-	for i := range b {
-		b[i] = byte(time.Now().UnixNano() >> (i * 3))
-	}
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
 	s := hex.EncodeToString(b[:])
 	return s[0:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:32]
 }
 
-func hostname() string {
-	h, err := exec.LookPath("hostname")
-	_ = h
-	if err != nil {
-		return "USER"
-	}
-	return "USER"
-}
+func hostname() string { return "USER" }
 
 func runSign(cmd, target string) (string, error) {
 	c := exec.Command("sh", "-c", cmd)
@@ -637,9 +766,13 @@ func parseRetryAfter(v string) time.Duration {
 	return 0
 }
 
+// truncate 按字节截断但不切断 UTF-8 字符。
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "..."
 }
@@ -674,6 +807,25 @@ func effortOr(v, def string) string {
 	return def
 }
 
+// normalizeEffort 兼容 OpenAI 风格的 reasoning_effort（none/low/medium/high/max）→ 豆包 "0"–"4"。
+func normalizeEffort(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "":
+		return ""
+	case "none", "off", "disabled", "0":
+		return "0"
+	case "minimal", "low", "1":
+		return "1"
+	case "medium", "2":
+		return "2"
+	case "high", "3":
+		return "3"
+	case "xhigh", "max", "maximum", "4":
+		return "4"
+	}
+	return ""
+}
+
 // modelParamFor 查某模型的上下文参数（先按请求名，再按 model_item_key）。
 func (s *Server) modelParamFor(modelName, modelKey string) (config.ModelParam, bool) {
 	if s.cfg.ModelParams == nil {
@@ -698,20 +850,16 @@ func (s *Server) adminModels(w http.ResponseWriter, r *http.Request) {
 		if p.TotalWindowSize != "" {
 			win = p.TotalWindowSize
 		}
-		enabled := true
-		if p.Enabled != nil {
-			enabled = *p.Enabled
-		}
 		item := map[string]any{
-			"id":               name,
-			"model_item_key":   s.cfg.ResolveModel(name),
-			"item_id":          p.ItemID,
-			"memory_profile":   p.MemoryProfile,
-			"context_length":   atoiSafe(win),
-			"ratio":            p.Ratio,
-			"display":          firstNonEmpty(p.Display, name),
-			"enabled":          enabled,
-			"is_default":       name == s.cfg.DefaultModel,
+			"id":             name,
+			"model_item_key": s.cfg.ResolveModel(name),
+			"item_id":        p.ItemID,
+			"memory_profile": p.MemoryProfile,
+			"context_length": atoiSafe(win),
+			"ratio":          p.Ratio,
+			"display":        firstNonEmpty(p.Display, name),
+			"enabled":        s.modelEnabled(name),
+			"is_default":     name == s.cfg.DefaultModel,
 		}
 		out = append(out, item)
 	}

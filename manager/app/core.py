@@ -51,6 +51,12 @@ def db() -> sqlite3.Connection:
 _key_cache = {"key": "", "ts": 0.0}
 
 
+def invalidate_service_key() -> None:
+    """密钥变更/删除后立即清空缓存，避免测试台 60s 内继续使用已失效密钥。"""
+    _key_cache["key"] = ""
+    _key_cache["ts"] = 0.0
+
+
 def resolve_service_key() -> str:
     """给面板自己调用 /v1/* 找一个可用密钥。
 
@@ -128,12 +134,14 @@ def gw_json(method: str, path: str, body=None, timeout: int = 30):
 
 # ---------------- 账号同步 ----------------
 def sync_accounts() -> dict:
-    """把面板启用的账号写进 accounts.json，并让网关热加载。"""
+    """把面板启用的账号原子写入 accounts.json（0600 权限），并让网关热加载。"""
     conn = db()
-    rows = conn.execute(
-        "SELECT name,cookie,device_id,web_id,note FROM accounts WHERE enabled=1"
-    ).fetchall()
-    conn.close()
+    try:
+        rows = conn.execute(
+            "SELECT name,cookie,device_id,web_id,note FROM accounts WHERE enabled=1"
+        ).fetchall()
+    finally:
+        conn.close()
     payload = {
         "accounts": [
             {
@@ -147,26 +155,35 @@ def sync_accounts() -> dict:
             for r in rows
         ]
     }
-    os.makedirs(os.path.dirname(os.path.abspath(ACCOUNTS_FILE)), exist_ok=True)
-    with open(ACCOUNTS_FILE, "w", encoding="utf-8") as f:
+    dst = os.path.abspath(ACCOUNTS_FILE)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, dst)
     return gw_json("POST", "/admin/reload")
 
 
 def log_request(**kw) -> None:
     conn = db()
-    conn.execute(
-        "INSERT INTO req_logs(ts,model,status,latency_ms,chars,conv,account,error)"
-        " VALUES(datetime('now','localtime'),?,?,?,?,?,?,?)",
-        (
-            kw.get("model", ""),
-            kw.get("status", 0),
-            kw.get("latency_ms", 0),
-            kw.get("chars", 0),
-            kw.get("conv", ""),
-            kw.get("account", ""),
-            kw.get("error", ""),
-        ),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            "INSERT INTO req_logs(ts,model,status,latency_ms,chars,conv,account,error)"
+            " VALUES(datetime('now','localtime'),?,?,?,?,?,?,?)",
+            (
+                kw.get("model", ""),
+                kw.get("status", 0),
+                kw.get("latency_ms", 0),
+                kw.get("chars", 0),
+                kw.get("conv", ""),
+                kw.get("account", ""),
+                kw.get("error", ""),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()

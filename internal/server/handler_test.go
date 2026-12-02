@@ -52,6 +52,11 @@ func newFakeDoubao(t *testing.T) *fakeDoubao {
 }
 
 func newTestServer(t *testing.T, baseURL string) *Server {
+	t.Helper()
+	tmp := t.TempDir()
+	t.Setenv("DOUBAO2API_KEYS", filepath.Join(tmp, "keys.json"))
+	t.Setenv("DOUBAO2API_USAGE", filepath.Join(tmp, "usage.jsonl"))
+	t.Setenv("DOUBAO2API_ACCOUNTS", filepath.Join(tmp, "accounts.json"))
 	cfg := map[string]any{
 		"listen":    "127.0.0.1:0",
 		"api_keys":  []string{"sk-down"},
@@ -67,7 +72,7 @@ func newTestServer(t *testing.T, baseURL string) *Server {
 		"pool": map[string]any{"deterministic": true, "sticky_ttl": "1m"},
 	}
 	raw, _ := json.Marshal(cfg)
-	p := filepath.Join(t.TempDir(), "config.json")
+	p := filepath.Join(tmp, "config.json")
 	if err := os.WriteFile(p, raw, 0o600); err != nil {
 		t.Fatalf("write cfg: %v", err)
 	}

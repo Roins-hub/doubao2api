@@ -25,7 +25,8 @@ PANEL_AUTH = os.environ.get("PANEL_AUTH", "")  # "user:pass"，空=不鉴权
 
 
 SESSION_COOKIE = "ds_panel_sess"
-SESSION_SECRET = (os.environ.get("PANEL_SECRET") or PANEL_AUTH or "doubao-panel").encode()
+_RAW_SECRET = (os.environ.get("PANEL_SECRET") or PANEL_AUTH or "doubao-panel").encode()
+SESSION_SECRET = hashlib.sha256(b"doubao-panel-sess-v1:" + _RAW_SECRET).digest()
 
 
 def _sign(val: str) -> str:
@@ -125,12 +126,13 @@ async def login_submit(request: Request):
     form = dict(urllib.parse.parse_qsl(raw, keep_blank_values=True))
     username = (form.get("username") or "").strip()
     password = form.get("password") or ""
-    want_user, _, want_pass = PANEL_AUTH.partition(":")
-    if username == want_user and hmac.compare_digest(password, want_pass):
+    want_user, sep, want_pass = PANEL_AUTH.partition(":")
+    if sep and hmac.compare_digest(username, want_user) and hmac.compare_digest(password, want_pass):
         exp = int(time.time()) + 7 * 24 * 3600
+        is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
         resp = RedirectResponse("/", status_code=302)
         resp.set_cookie(SESSION_COOKIE, _sign(f"{exp}|{username}"), max_age=7 * 24 * 3600,
-                        httponly=True, samesite="lax")
+                        httponly=True, samesite="lax", secure=is_https)
         return resp
     return HTMLResponse(LOGIN_HTML.replace("__ERR__", "用户名或密码不正确"), status_code=401)
 
@@ -165,14 +167,16 @@ class TestIn(BaseModel):
 def overview():
     st = core.gw_json("GET", "/admin/status")
     conn = core.db()
-    n_acc = conn.execute("SELECT COUNT(*) c FROM accounts WHERE enabled=1").fetchone()["c"]
-    today = conn.execute(
-        "SELECT COUNT(*) c, COALESCE(AVG(latency_ms),0) a FROM req_logs WHERE date(ts)=date('now')"
-    ).fetchone()
-    tokens_today = conn.execute(
-        "SELECT COALESCE(SUM(chars),0) c FROM req_logs WHERE date(ts)=date('now')"
-    ).fetchone()["c"]
-    conn.close()
+    try:
+        n_acc = conn.execute("SELECT COUNT(*) c FROM accounts WHERE enabled=1").fetchone()["c"]
+        today = conn.execute(
+            "SELECT COUNT(*) c, COALESCE(AVG(latency_ms),0) a FROM req_logs WHERE date(ts)=date('now','localtime')"
+        ).fetchone()
+        tokens_today = conn.execute(
+            "SELECT COALESCE(SUM(chars),0) c FROM req_logs WHERE date(ts)=date('now','localtime')"
+        ).fetchone()["c"]
+    finally:
+        conn.close()
     quota = core.gw_json("GET", "/admin/quota")
     gw_usage = core.gw_json("GET", "/admin/usage?days=7")
     u_today_req = sum(u.get("today_requests", 0) for u in (gw_usage.get("usage") or []))
@@ -217,43 +221,50 @@ def list_accounts():
 
 @app.post("/api/accounts")
 def upsert_account(a: AccountIn):
-    if not a.name.strip() or not a.cookie.strip():
+    name = a.name.strip()
+    cookie = " ".join(a.cookie.replace("\r", " ").replace("\n", " ").split())
+    if not name or not cookie:
         raise HTTPException(400, "name/cookie 必填")
     conn = core.db()
-    conn.execute(
-        "INSERT INTO accounts(name,cookie,device_id,web_id,note,enabled) VALUES(?,?,?,?,?,1) "
-        "ON CONFLICT(name) DO UPDATE SET cookie=excluded.cookie,device_id=excluded.device_id,"
-        "web_id=excluded.web_id,note=excluded.note,enabled=1",
-        (a.name.strip(), a.cookie.strip(), a.device_id, a.web_id, a.note),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            "INSERT INTO accounts(name,cookie,device_id,web_id,note,enabled) VALUES(?,?,?,?,?,1) "
+            "ON CONFLICT(name) DO UPDATE SET cookie=excluded.cookie,device_id=excluded.device_id,"
+            "web_id=excluded.web_id,note=excluded.note,enabled=1",
+            (name, cookie, a.device_id.strip(), a.web_id.strip(), a.note.strip()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     reload_res = core.sync_accounts()
-    core.gw_json("POST", "/admin/cookie", {"name": a.name, "cookie": a.cookie})
+    core.gw_json("POST", "/admin/cookie", {"name": name, "cookie": cookie})
     return {"ok": True, "reload": reload_res}
 
 
 @app.delete("/api/accounts/{name}")
 def delete_account(name: str):
     conn = core.db()
-    conn.execute("DELETE FROM accounts WHERE name=?", (name,))
-    conn.commit()
-    conn.close()
-    core.gw_json("DELETE", "/admin/accounts?name=" + name)
+    try:
+        conn.execute("DELETE FROM accounts WHERE name=?", (name,))
+        conn.commit()
+    finally:
+        conn.close()
+    core.gw_json("DELETE", "/admin/accounts?name=" + urllib.parse.quote(name, safe=""))
     return {"ok": True, "reload": core.sync_accounts()}
 
 
 @app.post("/api/accounts/{name}/toggle")
 def toggle_account(name: str):
     conn = core.db()
-    row = conn.execute("SELECT enabled FROM accounts WHERE name=?", (name,)).fetchone()
-    if not row:
+    try:
+        row = conn.execute("SELECT enabled FROM accounts WHERE name=?", (name,)).fetchone()
+        if not row:
+            raise HTTPException(404, "账号不存在")
+        new = 0 if row["enabled"] else 1
+        conn.execute("UPDATE accounts SET enabled=? WHERE name=?", (new, name))
+        conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "账号不存在")
-    new = 0 if row["enabled"] else 1
-    conn.execute("UPDATE accounts SET enabled=? WHERE name=?", (new, name))
-    conn.commit()
-    conn.close()
     return {"ok": True, "enabled": new, "reload": core.sync_accounts()}
 
 
@@ -282,7 +293,9 @@ def create_key(k: KeyIn):
 
 @app.delete("/api/keys/{kid}")
 def delete_key(kid: str):
-    return core.gw_json("DELETE", "/admin/keys?id=" + kid)
+    res = core.gw_json("DELETE", "/admin/keys?id=" + urllib.parse.quote(kid, safe=""))
+    core.invalidate_service_key()
+    return res
 
 
 @app.get("/api/usage")
@@ -322,7 +335,8 @@ def models_test(t: ModelTestIn):
 # ---------------- 每日签到 ----------------
 @app.post("/api/checkin")
 def run_checkin(name: str = ""):
-    return core.gw_json("POST", "/admin/checkin" + (f"?name={name}" if name else ""))
+    q = f"?name={urllib.parse.quote(name, safe='')}" if name else ""
+    return core.gw_json("POST", "/admin/checkin" + q)
 
 
 @app.get("/api/checkin")
@@ -336,14 +350,21 @@ def pool():
     return core.gw_json("GET", "/admin/accounts")
 
 
+@app.post("/api/pool/{name}/enable")
+def enable_pool_account(name: str):
+    return core.gw_json("POST", "/admin/accounts/enable?name=" + urllib.parse.quote(name, safe=""))
+
+
 @app.get("/api/logs")
 def logs(limit: int = Query(50, ge=1, le=500)):
     conn = core.db()
-    rows = conn.execute(
-        "SELECT ts,model,status,latency_ms,chars,conv,account,error FROM req_logs ORDER BY id DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    conn.close()
+    try:
+        rows = conn.execute(
+            "SELECT ts,model,status,latency_ms,chars,conv,account,error FROM req_logs ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        conn.close()
     return {"logs": [dict(r) for r in rows]}
 
 
@@ -365,7 +386,7 @@ def qr_start():
 
 @app.get("/api/qr/{qid}")
 def qr_poll(qid: str):
-    return core.gw_json("GET", f"/admin/accounts/qr?id={qid}")
+    return core.gw_json("GET", "/admin/accounts/qr?id=" + urllib.parse.quote(qid, safe=""))
 
 
 # ---------------- 聊天测试（SSE 透传 + 落日志）----------------
@@ -410,6 +431,10 @@ def test_chat(t: TestIn):
                         pass
                 yield s
         finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
             core.log_request(
                 model=t.model,
                 status=200,

@@ -23,8 +23,9 @@ import (
 
 // Msg OpenAI 风格消息。
 type Msg struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
 }
 
 // ChatRequest 客户端请求（只取本网关用得到的字段）。
@@ -93,11 +94,13 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 	if len(req.Messages) == 0 {
 		return nil, fmt.Errorf("messages 不能为空")
 	}
-	// 最后一条 user 文本
+	// 最后一条 user 文本及其下标
 	lastUser := ""
+	lastUserIdx := -1
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		if req.Messages[i].Role == "user" {
 			lastUser = req.Messages[i].Text()
+			lastUserIdx = i
 			break
 		}
 	}
@@ -107,18 +110,19 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 
 	text := lastUser
 	if o.ConversationID == "" && o.Flatten {
-		// 首轮：把历史压成一段，避免丢上下文
-		lastIdx := len(req.Messages) - 1
+		// 首轮：把历史与 system 提示压成一段，避免丢上下文
 		var b strings.Builder
 		for i, m := range req.Messages {
+			if i == lastUserIdx {
+				continue
+			}
 			t := strings.TrimSpace(m.Text())
 			if t == "" {
 				continue
 			}
-			if i == lastIdx {
-				break
-			}
 			switch m.Role {
+			case "system", "developer":
+				b.WriteString("系统指令：")
 			case "user":
 				b.WriteString("用户：")
 			case "assistant":

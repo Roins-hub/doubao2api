@@ -20,7 +20,6 @@ func (s *Server) accountsPath() string {
 	if p := os.Getenv("DOUBAO2API_ACCOUNTS"); p != "" {
 		return p
 	}
-	// 默认与 config.json 同目录
 	exe, err := os.Executable()
 	if err != nil {
 		return "accounts.json"
@@ -32,13 +31,16 @@ func (s *Server) accountsPath() string {
 func (s *Server) adminListAccounts(w http.ResponseWriter, r *http.Request) {
 	stats := s.pool.Stats()
 	out := make([]map[string]any, 0, len(stats))
+	s.mu.Lock()
 	for _, st := range stats {
 		item := map[string]any{
-			"name":     st.Name,
-			"cooling":  st.Cooling,
-			"disabled": st.Disabled,
-			"fails":    st.Fails,
-			"reason":   st.Reason,
+			"name":         st.Name,
+			"cooling":      st.Cooling,
+			"cool_left_ms": st.CoolLeftMS,
+			"disabled":     st.Disabled,
+			"fails":        st.Fails,
+			"in_flight":    st.InFlight,
+			"reason":       st.Reason,
 		}
 		if a, ok := s.accs[st.Name]; ok {
 			item["device_id"] = a.DeviceID
@@ -46,10 +48,12 @@ func (s *Server) adminListAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, item)
 	}
+	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": out, "healthy": s.pool.Healthy(), "total": s.pool.Len()})
 }
 
-// adminReload 从 accounts.json 热加载账号（只增不减，避免误删在途请求）。
+// adminReload 从 accounts.json 热同步账号：
+// 新增、更新（Cookie 变更自动复活）、移出面板已停用的文件来源账号。
 func (s *Server) adminReload(w http.ResponseWriter, r *http.Request) {
 	path := s.accountsPath()
 	raw, err := os.ReadFile(path)
@@ -64,32 +68,56 @@ func (s *Server) adminReload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	added := []string{}
+	updated := []string{}
+	removed := []string{}
+	seen := map[string]bool{}
+
 	s.mu.Lock()
 	for i := range f.Accounts {
 		a := f.Accounts[i]
 		a.Name = strings.TrimSpace(a.Name)
+		a.Cookie = strings.TrimSpace(a.Cookie)
 		if a.Name == "" || a.Cookie == "" {
 			continue
 		}
 		if a.LocalAppID == "" {
 			a.LocalAppID = "582478"
 		}
-		if _, exists := s.accs[a.Name]; exists {
-			continue // 已存在：不覆盖（Cookie 更新走重启或同名替换策略）
+		seen[a.Name] = true
+		if prev, exists := s.accs[a.Name]; exists {
+			cookieChanged := prev.Cookie != a.Cookie
+			if cookieChanged || prev.DeviceID != a.DeviceID || prev.WebID != a.WebID || prev.Note != a.Note {
+				s.accs[a.Name] = a
+				updated = append(updated, a.Name)
+				if cookieChanged {
+					s.pool.Enable(a.Name)
+				}
+			}
+			continue
 		}
 		s.accs[a.Name] = a
+		s.fromFile[a.Name] = true
 		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name})
 		added = append(added, a.Name)
 	}
+	for name := range s.fromFile {
+		if !seen[name] {
+			delete(s.accs, name)
+			delete(s.fromFile, name)
+			s.pool.Remove(name)
+			removed = append(removed, name)
+		}
+	}
 	s.mu.Unlock()
 
-	logf("admin_reload file=%s added=%d total=%d", path, len(added), s.pool.Len())
+	logf("admin_reload file=%s added=%d updated=%d removed=%d total=%d", path, len(added), len(updated), len(removed), s.pool.Len())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"added": added, "total": s.pool.Len(), "healthy": s.pool.Healthy(),
+		"added": added, "updated": updated, "removed": removed,
+		"total": s.pool.Len(), "healthy": s.pool.Healthy(),
 	})
 }
 
-// adminSetCookie 更新某账号 Cookie（面板改 Cookie 后调用）。
+// adminSetCookie 更新某账号 Cookie，并自动解除因旧 Cookie 触发的停用/冷却。
 func (s *Server) adminSetCookie(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name   string `json:"name"`
@@ -99,6 +127,8 @@ func (s *Server) adminSetCookie(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "参数错误", "bad_json", "invalid_request_error")
 		return
 	}
+	body.Name = strings.TrimSpace(body.Name)
+	body.Cookie = strings.TrimSpace(body.Cookie)
 	if body.Name == "" || body.Cookie == "" {
 		writeErr(w, http.StatusBadRequest, "name/cookie 不能为空", "bad_request", "invalid_request_error")
 		return
@@ -114,7 +144,23 @@ func (s *Server) adminSetCookie(w http.ResponseWriter, r *http.Request) {
 		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name})
 	}
 	s.mu.Unlock()
+	s.pool.Enable(body.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": body.Name})
+}
+
+// adminEnable 人工恢复被自动停用或冷却中的账号。
+func (s *Server) adminEnable(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "缺少 name", "bad_request", "invalid_request_error")
+		return
+	}
+	if !s.pool.Enable(name) {
+		writeErr(w, http.StatusNotFound, "账号不存在: "+name, "not_found", "invalid_request_error")
+		return
+	}
+	logf("admin_enable name=%s", name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name, "healthy": s.pool.Healthy()})
 }
 
 // adminDelete 停用某账号（从池中移除；Cookie 保留在文件里由面板管理）。
@@ -126,6 +172,7 @@ func (s *Server) adminDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	delete(s.accs, name)
+	delete(s.fromFile, name)
 	s.mu.Unlock()
 	s.pool.Remove(name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": name, "total": s.pool.Len()})
@@ -145,6 +192,8 @@ func (s *Server) loadAccountsFile() {
 	s.mu.Lock()
 	for i := range f.Accounts {
 		a := f.Accounts[i]
+		a.Name = strings.TrimSpace(a.Name)
+		a.Cookie = strings.TrimSpace(a.Cookie)
 		if a.Name == "" || a.Cookie == "" {
 			continue
 		}
@@ -155,6 +204,7 @@ func (s *Server) loadAccountsFile() {
 			continue
 		}
 		s.accs[a.Name] = a
+		s.fromFile[a.Name] = true
 		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name})
 		n++
 	}

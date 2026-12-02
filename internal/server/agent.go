@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"doubao2api/internal/config"
 	"doubao2api/internal/doubao"
@@ -53,6 +54,7 @@ type pendingCall struct {
 }
 
 type agentSession struct {
+	mu        sync.Mutex
 	SandboxID string        `json:"sandbox_id"`
 	AgentID   string        `json:"agent_id"`
 	ConvID    string        `json:"conv_id"`
@@ -109,9 +111,9 @@ func (s *Server) agentPost(ctx context.Context, acct config.Account, path string
 	if err != nil {
 		return nil, err
 	}
-	url := "https://www.doubao.com" + path +
+	u := "https://www.doubao.com" + path +
 		"?version_code=20800&language=zh&device_platform=web&os=windows&doubao_device_platform=desktop&aid=582478"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(buf))
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +184,8 @@ func (s *Server) agentHandleCall(ctx context.Context, acct config.Account, sess 
 	input, _ := call["input"].(string)
 	meta, _ := call["agent_meta"].(map[string]any)
 	msgID, _ := meta["msg_id"].(string)
+
+	sess.mu.Lock()
 	if sb, ok := meta["sandbox_id"].(string); ok && sb != "" {
 		sess.SandboxID = sb
 	}
@@ -191,10 +195,12 @@ func (s *Server) agentHandleCall(ctx context.Context, acct config.Account, sess 
 	if aid, ok := meta["agent_id"].(string); ok && aid != "" {
 		sess.AgentID = aid
 	}
+	sandboxID := sess.SandboxID
+	sess.mu.Unlock()
 
 	// 内部工具：直接执行并回传，不打断对话
 	if internalTools[name] {
-		s.agentApplyWorkspace(ctx, acct, sess, input)
+		s.agentApplyWorkspace(ctx, acct, sandboxID, input)
 		s.agentComplete(ctx, acct, msgID)
 		logf("agent_internal name=%s msg=%s", name, msgID)
 		return pendingCall{}, false
@@ -203,7 +209,7 @@ func (s *Server) agentHandleCall(ctx context.Context, acct config.Account, sess 
 	// IDE 工具：ack + complete 由调用方在结果回传时做
 	if !ideTools[name] {
 		// 未知工具：回一个错误结果，避免服务端一直等
-		_ = s.agentUpload(ctx, acct, sess.SandboxID, map[string]any{
+		_ = s.agentUpload(ctx, acct, sandboxID, map[string]any{
 			"id": id, "name": name, "isError": true,
 			"content": []any{map[string]any{"type": "text", "text": "unsupported tool: " + name}},
 		})
@@ -216,8 +222,8 @@ func (s *Server) agentHandleCall(ctx context.Context, acct config.Account, sess 
 }
 
 // agentApplyWorkspace 真正执行 local.workspace.apply：
-// 按 operations 在 workspace 根目录下落盘（ensure_dir / ensure_file / write_file）。
-func (s *Server) agentApplyWorkspace(ctx context.Context, acct config.Account, sess *agentSession, input string) {
+// 按 operations 严格限定在配置 workspace 根目录下落盘，拒绝越界路径与删除根目录。
+func (s *Server) agentApplyWorkspace(ctx context.Context, acct config.Account, sandboxID, input string) {
 	var req struct {
 		Workspace struct {
 			Root string `json:"root"`
@@ -231,26 +237,32 @@ func (s *Server) agentApplyWorkspace(ctx context.Context, acct config.Account, s
 	}
 	_ = json.Unmarshal([]byte(input), &req)
 
-	root := s.cfg.WorkMode.Workspace
-	if root == "" {
-		root = filepath.Join(os.TempDir(), "doubao-agent-workspace")
+	baseRoot := s.cfg.WorkMode.Workspace
+	if baseRoot == "" {
+		baseRoot = filepath.Join(os.TempDir(), "doubao-agent-workspace")
 	}
-	if req.Workspace.Root != "" && isAbsLike(req.Workspace.Root) {
-		root = req.Workspace.Root
+	root := baseRoot
+	// 只允许上游指定位于 baseRoot 之内的子目录，绝不允许覆盖到磁盘任意路径
+	if req.Workspace.Root != "" {
+		if sub, err := resolveWithinRoot(baseRoot, req.Workspace.Root); err == nil {
+			root = sub
+		}
 	}
-	_ = os.MkdirAll(root, 0o755)
+	absRoot, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		absRoot = filepath.Clean(root)
+	}
+	_ = os.MkdirAll(absRoot, 0o755)
 
 	applied, failed := 0, 0
 	var notes []string
 	for _, op := range req.Operations {
-		target := filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(op.Path, "/")))
-		clean := filepath.Clean(target)
-		if !strings.HasPrefix(clean, filepath.Clean(root)) {
+		clean, err := resolveWithinRoot(absRoot, strings.TrimPrefix(op.Path, "/"))
+		if err != nil {
 			failed++
 			notes = append(notes, "deny:"+op.Path)
 			continue
 		}
-		var err error
 		switch op.Type {
 		case "ensure_dir":
 			err = os.MkdirAll(clean, 0o755)
@@ -280,7 +292,11 @@ func (s *Server) agentApplyWorkspace(ctx context.Context, acct config.Account, s
 				}
 			}
 		case "remove_file", "remove_dir":
-			err = os.RemoveAll(clean)
+			if clean == absRoot {
+				err = fmt.Errorf("拒绝删除工作区根目录")
+			} else {
+				err = os.RemoveAll(clean)
+			}
 		default:
 			// 未知操作：忽略但不算失败
 		}
@@ -297,26 +313,32 @@ func (s *Server) agentApplyWorkspace(ctx context.Context, acct config.Account, s
 	if len(notes) > 0 {
 		summary += " " + strings.Join(notes, ";")
 	}
-	_ = s.agentUpload(ctx, acct, sess.SandboxID, map[string]any{
+	_ = s.agentUpload(ctx, acct, sandboxID, map[string]any{
 		"id": "ws-" + shortHash(input), "name": "local.workspace.apply", "isError": failed > 0,
 		"content": []any{map[string]any{"type": "text", "text": summary}},
 		"structured_result": map[string]any{"data": map[string]any{
-			"applied": applied, "failed": failed, "root": root,
+			"applied": applied, "failed": failed, "root": absRoot,
 		}},
 	})
-	logf("agent_ws_apply applied=%d failed=%d root=%s", applied, failed, root)
+	logf("agent_ws_apply applied=%d failed=%d root=%s", applied, failed, absRoot)
 }
 
 // agentUploadResults 把 IDE 回传的 tool 消息写回豆包，然后清空 pending。
 func (s *Server) agentUploadResults(ctx context.Context, acct config.Account, sess *agentSession,
 	results map[string]string) {
 
-	for _, p := range sess.Pending {
+	sess.mu.Lock()
+	pending := append([]pendingCall(nil), sess.Pending...)
+	sandboxID := sess.SandboxID
+	sess.Pending = nil
+	sess.mu.Unlock()
+
+	for _, p := range pending {
 		text, ok := results[p.ToolCallID]
 		if !ok {
 			continue
 		}
-		_ = s.agentUpload(ctx, acct, sess.SandboxID, map[string]any{
+		_ = s.agentUpload(ctx, acct, sandboxID, map[string]any{
 			"id": p.ToolCallID, "name": p.Name, "isError": false,
 			"content":           []any{map[string]any{"type": "text", "text": text}},
 			"structured_result": map[string]any{"data": map[string]any{"text": text}},
@@ -324,46 +346,19 @@ func (s *Server) agentUploadResults(ctx context.Context, acct config.Account, se
 		s.agentComplete(ctx, acct, p.MsgID)
 		logf("agent_upload name=%s id=%s len=%d", p.Name, p.ToolCallID, len(text))
 	}
-	sess.Pending = nil
 }
 
 // agentToolMessages 收集请求里 role=tool 的结果，key=tool_call_id。
-func agentToolMessages(req any) map[string]string {
+func agentToolMessages(req *doubao.ChatRequest) map[string]string {
 	out := map[string]string{}
-	type msg struct {
-		Role       string          `json:"role"`
-		ToolCallID string          `json:"tool_call_id"`
-		Content    json.RawMessage `json:"content"`
-	}
-	raw, err := json.Marshal(req)
-	if err != nil {
+	if req == nil {
 		return out
 	}
-	var wrapper struct {
-		Messages []msg `json:"messages"`
-	}
-	if json.Unmarshal(raw, &wrapper) != nil {
-		return out
-	}
-	for _, m := range wrapper.Messages {
+	for _, m := range req.Messages {
 		if m.Role != "tool" || m.ToolCallID == "" {
 			continue
 		}
-		var s string
-		if json.Unmarshal(m.Content, &s) == nil {
-			out[m.ToolCallID] = s
-			continue
-		}
-		var parts []struct {
-			Text string `json:"text"`
-		}
-		if json.Unmarshal(m.Content, &parts) == nil {
-			var b strings.Builder
-			for _, p := range parts {
-				b.WriteString(p.Text)
-			}
-			out[m.ToolCallID] = b.String()
-		}
+		out[m.ToolCallID] = m.Text()
 	}
 	return out
 }
@@ -384,13 +379,17 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 		default:
 		}
 
+		sess.mu.Lock()
 		base := sess.NextSeq
 		if base < 0 {
 			base = 0
 		}
+		agentID := sess.AgentID
+		sess.mu.Unlock()
+
 		ids := make([]string, 0, window)
 		for i := 0; i < window; i++ {
-			ids = append(ids, fmt.Sprintf("%s:%s:%s:message:%d", sess.AgentID, acct.DeviceID, "582478", base+i))
+			ids = append(ids, fmt.Sprintf("%s:%s:%s:message:%d", agentID, acct.DeviceID, "582478", base+i))
 		}
 		calls, err := s.agentAck(ctx, acct, ids)
 		if err != nil {
@@ -405,178 +404,207 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 		}
 		errs = 0
 		if len(calls) == 0 {
-			time.Sleep(400 * time.Millisecond)
+			tm := time.NewTimer(400 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return pendingCall{}, false
+			case <-done:
+				tm.Stop()
+				return pendingCall{}, false
+			case <-tm.C:
+			}
 			continue
 		}
 		logf("agent_ack_hit base=%d calls=%d", base, len(calls))
 		for _, call := range calls {
 			if p, stop := s.agentHandleCall(ctx, acct, sess, call); stop {
+				sess.mu.Lock()
 				sess.NextSeq = base + window
+				sess.mu.Unlock()
 				return p, true
 			}
 		}
+		sess.mu.Lock()
 		sess.NextSeq = base + window
-	}
-}
-
-
-// agentSink 把上游 SSE 转成 OpenAI 流，同时把 agent 元信息写进会话。
-type agentSink struct {
-	s      *Server
-	w      http.ResponseWriter
-	fl     http.Flusher
-	id     string
-	created int64
-	sess   *agentSession
-	convID string
-	wrote  bool
-}
-
-func (a *agentSink) OnText(t string) {
-	a.wrote = true
-	writeChunk(a.w, a.fl, a.id, a.created, map[string]any{"content": t}, nil)
-}
-
-func (a *agentSink) OnReasoning(t string) {
-	writeChunk(a.w, a.fl, a.id, a.created, map[string]any{"reasoning_content": t}, nil)
-}
-
-func (a *agentSink) OnConversation(conv, sec string) {
-	if conv != "" {
-		a.convID = conv
-		a.sess.ConvID = conv
-	}
-}
-
-func (a *agentSink) OnFinish(endType int, brief string) {
-	if brief != "" && !a.wrote {
-		writeChunk(a.w, a.fl, a.id, a.created, map[string]any{"content": brief}, nil)
+		sess.mu.Unlock()
 	}
 }
 
 // forwardAgentWithTools 在工作模式下并行轮询 tool_local 队列：
 // 命中 IDE 工具就中断上游流、把工具作为 OpenAI tool_calls 返回给客户端。
+// 返回 (httpStatus, retry, errMsg)，不再在出错时回退重发重复请求。
 func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest,
-	body []byte, acct config.Account, convKey string, started time.Time) (int, bool) {
+	body []byte, acct config.Account, convKey, uk string, started time.Time) (int, bool, string) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	logf("agent_enter conv=%s stream=%v", convKey, req.Stream)
 
-	ukAny, _ := agentKeyByConv.Load(convKey)
-	uk, _ := ukAny.(string)
-
 	sess := agentGet(convKey)
 	if sess == nil {
 		sess = &agentSession{Account: acct.Name}
 	}
+	sess.mu.Lock()
 	sess.AgentID = uk
 	if m := regexpSandbox.FindSubmatch(body); len(m) > 1 {
 		sess.SandboxID = string(m[1])
 	}
+	hasPending := len(sess.Pending) > 0
+	sess.mu.Unlock()
 
 	// 先回填上一轮 IDE 工具结果，服务端才会继续往下跑
-	if len(sess.Pending) > 0 {
-		results := agentToolMessages(&req)
+	if hasPending {
+		results := agentToolMessages(req)
 		s.agentUploadResults(ctx, acct, sess, results)
 	}
 	agentPut(convKey, sess)
 
-	target, err := s.buildURL(acct)
-	if err != nil {
-		return 0, false
-	}
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
-	if err != nil {
-		return 0, false
-	}
-	hreq.Header.Set("Content-Type", "application/json")
-	hreq.Header.Set("Accept", "*/*")
-	hreq.Header.Set("agw-js-conv", "str, str")
-	hreq.Header.Set("last-event-id", "undefined")
-	hreq.Header.Set("x-flow-trace", "04-0000000000000000000000000000000-0000000000000000-01")
-	hreq.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
-	hreq.Header.Set("Referer", "https://www.doubao.com/")
-	hreq.Header.Set("Cookie", acct.Cookie)
-
-	resp, err := s.http.Do(hreq)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return 0, false // 交回普通转发路径（含换号重试逻辑）
+	resp, st, retry, errMsg := s.doUpstreamPost(ctx, w, body, acct)
+	if resp == nil {
+		return st, retry, errMsg
 	}
 	defer resp.Body.Close()
 
 	hdr := w.Header()
-	hdr.Set("Content-Type", "text/event-stream")
+	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
 	hdr.Set("Cache-Control", "no-cache")
 	hdr.Set("Connection", "keep-alive")
+	hdr.Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	fl, _ := w.(http.Flusher)
 
 	id := "chatcmpl-" + shortHash(uk+acct.Name)
 	created := started.Unix()
-	sk := &agentSink{s: s, w: w, fl: fl, id: id, created: created, sess: sess}
+	model := req.Model
 
 	// 轮询工具队列
 	var pending pendingCall
-	var mu sync.Mutex
+	var pmu sync.Mutex
 	done := make(chan struct{})
+	pollDone := make(chan struct{})
 	go func() {
+		defer close(pollDone)
 		if uk == "" || acct.DeviceID == "" {
 			return
 		}
 		if p, ok := s.agentPoll(ctx, acct, sess, done); ok {
-			mu.Lock()
+			pmu.Lock()
 			pending = p
-			mu.Unlock()
+			pmu.Unlock()
 			cancel() // 打断上游流，交给客户端执行工具
 		}
 	}()
 
-	err = doubao.Pump(resp.Body, sk)
-	close(done)
+	sk := &sink{ch: make(chan ev, 64)}
+	go func() {
+		defer close(sk.ch)
+		if err := doubao.Pump(resp.Body, sk); err != nil && err != io.EOF {
+			if ctx.Err() == nil {
+				logf("agent_pump_err conv=%s err=%v", convKey, err)
+			}
+		}
+	}()
 
-	if sk.convID != "" {
-		s.setConv(convKey, sk.convID, "")
+	hb := time.Duration(s.cfg.Upstream.HeartbeatSeconds) * time.Second
+	ticker := time.NewTicker(hb)
+	defer ticker.Stop()
+
+	wrote := false
+	convID := ""
+	sectionID := ""
+
+	for {
+		select {
+		case <-r.Context().Done():
+			close(done)
+			<-pollDone
+			logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(started).Round(time.Millisecond))
+			return 0, false, ""
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				close(done)
+				<-pollDone
+				return 0, false, ""
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		case e, ok := <-sk.ch:
+			if !ok {
+				goto finish
+			}
+			switch e.kind {
+			case evText:
+				wrote = true
+				writeChunkModel(w, fl, id, created, model, map[string]any{"content": e.text}, nil)
+			case evReason:
+				writeChunkModel(w, fl, id, created, model, map[string]any{"reasoning_content": e.text}, nil)
+			case evConv:
+				if e.conv != "" {
+					convID = e.conv
+					sectionID = e.section
+					sess.mu.Lock()
+					sess.ConvID = e.conv
+					sess.mu.Unlock()
+				}
+			case evFinish:
+				if e.brief != "" && !wrote && sk.final.Len() == 0 {
+					wrote = true
+					sk.final.WriteString(e.brief)
+					writeChunkModel(w, fl, id, created, model, map[string]any{"content": e.brief}, nil)
+				}
+			}
+		}
 	}
 
-	mu.Lock()
-	pc := pending
-	mu.Unlock()
+finish:
+	close(done)
+	<-pollDone
 
+	if convID != "" {
+		s.setConv(convKey, convID, sectionID, acct.Name)
+	}
+
+	pmu.Lock()
+	pc := pending
+	pmu.Unlock()
+
+	chars := utf8.RuneCountInString(sk.final.String())
 	if pc.ToolCallID != "" {
+		sess.mu.Lock()
 		sess.Pending = append(sess.Pending, pc)
+		sess.mu.Unlock()
 		agentPut(convKey, sess)
-		// 以 tool_calls 收尾
-		writeChunk(w, fl, id, created, map[string]any{
+		writeChunkModel(w, fl, id, created, model, map[string]any{
 			"tool_calls": []any{map[string]any{
 				"index": 0, "id": pc.ToolCallID, "type": "function",
 				"function": map[string]any{"name": pc.Name, "arguments": pc.Arguments()},
 			}},
 		}, nil)
 		fin := "tool_calls"
-		writeChunk(w, fl, id, created, map[string]any{}, &fin)
-		fmt.Fprint(w, "data: [DONE]\n\n")
+		writeChunkModel(w, fl, id, created, model, map[string]any{}, &fin)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		if fl != nil {
 			fl.Flush()
 		}
-		logf("agent_tool_call name=%s id=%s conv=%s err=%v", pc.Name, pc.ToolCallID, convKey, err)
-		return http.StatusOK, true
+		logf("agent_tool_call name=%s id=%s conv=%s", pc.Name, pc.ToolCallID, convKey)
+		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(started)/time.Millisecond))
+		return http.StatusOK, false, ""
 	}
 
-	// 没有工具：正常收尾
-	if err != nil {
-		logf("agent_pump_err conv=%s err=%v", convKey, err)
+	if !wrote && sk.final.Len() == 0 {
+		writeChunkModel(w, fl, id, created, model, map[string]any{"content": "(空响应)"}, nil)
 	}
 	fin := "stop"
-	writeChunk(w, fl, id, created, map[string]any{}, &fin)
-	fmt.Fprint(w, "data: [DONE]\n\n")
+	writeChunkModel(w, fl, id, created, model, map[string]any{}, &fin)
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if fl != nil {
 		fl.Flush()
 	}
-	return http.StatusOK, true
+	logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct.Name, model, time.Since(started).Round(time.Millisecond), chars)
+	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(started)/time.Millisecond))
+	return http.StatusOK, false, ""
 }
 
 // isAbsLike 判断路径是否形如绝对路径（Win 盘符或 / 开头）。

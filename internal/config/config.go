@@ -81,6 +81,14 @@ type Config struct {
 		Enabled *bool `json:"enabled"`
 	} `json:"agent_bridge"`
 
+	// MCP 内置 MCP Server 安全配置：
+	// 未配置 token 且 allow_public=false 时仅允许本机回环访问，避免公网无鉴权 RCE。
+	MCP struct {
+		Token              string `json:"token"`                // 可选：访问令牌（也可设 DOUBAO2API_MCP_TOKEN）
+		AllowPublic        bool   `json:"allow_public"`         // 显式允许无令牌公网访问（不推荐）
+		ExecTimeoutSeconds int    `json:"exec_timeout_seconds"` // Bash 单次命令超时，默认 30s
+	} `json:"mcp"`
+
 	QR struct {
 		Enabled  bool              `json:"enabled"`
 		GetURL   string            `json:"get_url"`
@@ -126,6 +134,12 @@ func (c *Config) applyDefaults() error {
 	}
 	if c.AdminToken == "" {
 		c.AdminToken = os.Getenv("DOUBAO2API_ADMIN_TOKEN")
+	}
+	if c.MCP.Token == "" {
+		c.MCP.Token = os.Getenv("DOUBAO2API_MCP_TOKEN")
+	}
+	if c.MCP.ExecTimeoutSeconds <= 0 {
+		c.MCP.ExecTimeoutSeconds = 30
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"

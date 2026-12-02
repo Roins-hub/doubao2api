@@ -87,12 +87,20 @@ func (s *Server) loadKeys() {
 	}
 }
 
-// saveKeys 落盘。
+// saveKeys 原子落盘（先写临时文件再替换，避免写半截损坏 keys.json）。
 func (s *Server) saveKeys() {
 	keyMu.RLock()
 	out, _ := json.MarshalIndent(keysDB, "", "  ")
 	keyMu.RUnlock()
-	_ = os.WriteFile(s.keysPath(), out, 0o600)
+	dst := s.keysPath()
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err == nil {
+		if os.Rename(tmp, dst) == nil {
+			return
+		}
+		_ = os.Remove(tmp)
+	}
+	_ = os.WriteFile(dst, out, 0o600)
 }
 
 // lookupKey 用常量时间比较匹配密钥，返回命中的 key。
@@ -218,7 +226,8 @@ func (s *Server) adminUsage(w http.ResponseWriter, r *http.Request) {
 		LastTS   int64  `json:"last_ts"`
 	}
 	byKey := map[string]*agg{}
-	todayStart := time.Now().Truncate(24 * time.Hour).Unix()
+	now := time.Now()
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
 
 	f, err := os.Open(s.usagePath())
 	if err == nil {

@@ -128,6 +128,11 @@ func (s *Server) qrPoll(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	qrMu.Lock()
 	sess, ok := qrSess[id]
+	var curStatus, token string
+	if ok {
+		curStatus = sess.Status
+		token = sess.Token
+	}
 	qrMu.Unlock()
 	if !ok {
 		writeErr(w, http.StatusNotFound, "会话不存在或已过期", "qr_not_found", "invalid_request_error")
@@ -143,7 +148,7 @@ func (s *Server) qrPoll(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.cfg.QR.Query {
 		q.Set(k, v)
 	}
-	q.Set("token", sess.Token)
+	q.Set("token", token)
 	addTS(q)
 	u.RawQuery = q.Encode()
 
@@ -152,7 +157,7 @@ func (s *Server) qrPoll(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Referer", "https://www.doubao.com/")
 	resp, err := s.http.Do(req)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": sess.Status, "message": "轮询失败: " + err.Error()})
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": curStatus, "message": "轮询失败: " + err.Error()})
 		return
 	}
 	defer resp.Body.Close()
@@ -170,16 +175,16 @@ func (s *Server) qrPoll(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal(raw, &payload)
 
 	status := mapQRStatus(payload.Data.Status)
+	msg := ""
 	if status == "" {
-		status = sess.Status
-		if payload.Data.Description != "" {
-			sess.Message = payload.Data.Description
-		}
+		status = curStatus
+		msg = payload.Data.Description
 	}
 	if payload.Data.RedirectURL != "" {
-		sess.Message = payload.Data.RedirectURL
+		msg = payload.Data.RedirectURL
 	}
 
+	account := ""
 	if status == "confirmed" {
 		cookie := collectCookies(resp)
 		// 网页版登录：Cookie 往往在 redirect_url 那一跳才下发
@@ -194,17 +199,25 @@ func (s *Server) qrPoll(w http.ResponseWriter, r *http.Request) {
 			s.accs[name] = config.Account{Name: name, Cookie: cookie, LocalAppID: "582478", Note: "扫码新增"}
 			s.mu.Unlock()
 			s.pool.Add(pool.Key{Name: name, Key: name})
-			sess.Account = name
+			account = name
 			logf("qr_confirmed id=%s account=%s", id, name)
 		}
 	}
 
 	qrMu.Lock()
 	sess.Status = status
+	if msg != "" {
+		sess.Message = msg
+	}
+	if account != "" {
+		sess.Account = account
+	}
+	outMsg := sess.Message
+	outAcct := sess.Account
 	qrMu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id": id, "status": status, "message": sess.Message, "account": sess.Account,
+		"id": id, "status": status, "message": outMsg, "account": outAcct,
 	})
 }
 
@@ -248,8 +261,17 @@ func addTS(q url.Values) {
 	q.Set("ts", strconv.FormatInt(time.Now().Unix(), 10))
 }
 
-// followForCookies 跟随 redirect_url，收集最终响应里的 Set-Cookie。
+// followForCookies 跟随 redirect_url（仅限豆包/字节官方 HTTPS 域名，防 SSRF），收集 Set-Cookie。
 func (s *Server) followForCookies(ctx context.Context, redirect string) (string, error) {
+	u, err := url.Parse(redirect)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("拒绝非法跳转地址")
+	}
+	host := strings.ToLower(u.Hostname())
+	allowed := host == "doubao.com" || strings.HasSuffix(host, ".doubao.com") || strings.HasSuffix(host, ".bytedance.com")
+	if !allowed {
+		return "", fmt.Errorf("拒绝跳转至非官方域名: %s", host)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, redirect, nil)
 	if err != nil {
 		return "", err

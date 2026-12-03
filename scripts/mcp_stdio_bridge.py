@@ -21,10 +21,9 @@ TOKEN = os.environ.get("MCP_HTTP_TOKEN", "").strip()
 
 def forward(req: dict) -> dict | None:
     body = json.dumps(req, ensure_ascii=False).encode()
-    headers = {"Content-Type": "application/json"}
+    r = urllib.request.Request(URL, data=body, headers={"Content-Type": "application/json"})
     if TOKEN:
-        headers["Authorization"] = f"Bearer {TOKEN}"
-    r = urllib.request.Request(URL, data=body, headers=headers)
+        r.add_unredirected_header("Authorization", f"Bearer {TOKEN}")
     try:
         with urllib.request.urlopen(r, timeout=300) as resp:
             raw = resp.read().decode("utf-8", "ignore").strip()

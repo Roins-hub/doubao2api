@@ -52,6 +52,20 @@ OpenAI SDK / DSH / Cherry Studio
 
 ## 快速开始
 
+### Windows x64 预编译版
+
+从 [GitHub Releases](https://github.com/yyydsz/doubao2api/releases) 下载 `doubao2api-windows-amd64.zip`，解压到独立目录。
+同一 Release 提供 `.sha256` 校验文件，可用 PowerShell 的 `Get-FileHash` 核对。
+
+```powershell
+Copy-Item config.example.json config.json
+# 编辑 config.json，配置豆包账号及自定义 api_keys 后启动
+.\doubao2api.exe -config config.json
+```
+
+预编译包包含网关和示例配置。需要管理面板时，按下文安装 Python 依赖并启动面板。
+维护者推送 `v` 开头的数字版本标签（例如 `v0.1.0`）时，GitHub Actions 会构建、验证并发布 Windows x64 包。
+
 ### 1. 编译
 
 ```bash

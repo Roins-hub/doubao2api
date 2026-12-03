@@ -324,13 +324,8 @@ Cookie 失效导致的失败**不是** 401 这种形态，而是上游错误（`
 
 表现：第三方 IDE 发完请求后一直在等 `tool_calls`，界面就"一直转"。
 
-三种可选做法：
-
-| 方案 | 说明 | 稳定性 |
-|---|---|---|
-| 提示词模拟函数调用 | 把 tools schema 注入 prompt，要求模型输出约定 JSON，网关解析成 `tool_calls` 流 | 取决于模型遵循度，需重试兜底 |
-| 换支持工具的模型/接口 | 用官方 OpenAI/Anthropic 等具备原生 function calling 的接口 | 高 |
-| 只用对话能力 | 在 IDE 里关掉 agent/工具模式，当纯聊天用 | 高 |
+纯 OpenAI 模式下，网关暂未将 IDE 在 `tools` 里声明的函数注册给上游。需要调用 IDE 自带工具时，请选择支持原生函数调用的接口，或在客户端通过下文的 MCP 配置单独添加网关工具。
+只想使用本项目的文本能力时，将 IDE 切到聊天模式即可。
 
 > 另外：IDE 通常不会传 `metadata.conversation_id`，所以每轮请求都会在豆包客户端里新建一个会话。
 > 上下文不受影响（完整 `messages` 都会转发），只是客户端会话列表会比较乱；想复用会话可在请求里带同一个 `metadata.conversation_id`。
@@ -364,7 +359,11 @@ POST /alice/office/skills/manage/connector/create_personal
 网关内置 MCP server，端点 `POST /mcp`，工具为 `Bash` / `Read` / `Write` / `List`，
 在 `work_mode.workspace` 下执行。
 
-在支持 MCP 的客户端（DSH / Claude Desktop / Cursor 等）里配置：
+在支持 MCP 的客户端（如 DSH、Claude Desktop、Cursor）中，把下面的配置加入客户端的 MCP 设置。此处的 `/mcp` 与模型使用的 `/v1` 是两个不同的地址。
+
+默认只接受回环连接。如果网关设置了 `mcp.token` 或 `DOUBAO2API_MCP_TOKEN`，本机也必须提供相同令牌。stdio 模式在客户端的 `env` 中设置 `MCP_HTTP_TOKEN`，HTTP 模式在客户端支持自定义请求头时使用 `Authorization: Bearer <令牌>`。两端不在同一主机时，使用受信任的 HTTPS 地址，或由 SSH 隧道转发至网关的回环地址。
+
+连接后，可先在客户端刷新工具列表，再让客户端用 `List` 列出配置的工作目录，确认工具链路可以用。
 
 ```jsonc
 // 方式 1：stdio（客户端只支持命令行启动时用，脚本在仓库 scripts/ 下）
@@ -372,7 +371,8 @@ POST /alice/office/skills/manage/connector/create_personal
   "mcpServers": {
     "doubao-bridge": {
       "command": "python",
-      "args": ["<仓库路径>/scripts/mcp_stdio_bridge.py"]
+      "args": ["<仓库路径>/scripts/mcp_stdio_bridge.py"],
+      "env": { "MCP_HTTP_TOKEN": "<已配置的 MCP 令牌，未配置则删除 env>" }
     }
   }
 }
@@ -385,7 +385,7 @@ POST /alice/office/skills/manage/connector/create_personal
 }
 ```
 
-也可以把它注册成豆包自己的「个人 connector」，让豆包直接调用：
+也可以把它注册成豆包自己的「个人 connector」，让豆包直接调用。远程接入前，按上面的访问控制配置令牌，并确认 Connector 支持传递该令牌：
 
 ```
 POST /alice/office/skills/manage/connector/create_personal

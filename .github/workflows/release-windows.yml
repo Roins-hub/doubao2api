@@ -1,0 +1,80 @@
+name: Windows 网关发布
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release-windows.yml'
+      - 'cmd/server/**'
+      - 'internal/**'
+      - 'go.mod'
+      - 'config.example.json'
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 构建并验证 Windows x64 网关
+        shell: pwsh
+        env:
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          New-Item -ItemType Directory -Path dist/bundle | Out-Null
+          go build -trimpath -ldflags '-s -w' -o dist/bundle/doubao2api.exe ./cmd/server
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./dist/bundle/doubao2api.exe -h
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 打包并生成 SHA-256
+        shell: pwsh
+        run: |
+          $cfg = Get-Content config.example.json -Raw | ConvertFrom-Json
+          $cfg.listen = '127.0.0.1:8850'
+          $cfg.api_keys = @()
+          $cfg | ConvertTo-Json -Depth 100 | Set-Content dist/bundle/config.example.json -Encoding utf8NoBOM
+          Copy-Item README.md, LICENSE dist/bundle/
+          $asset = 'doubao2api-windows-amd64.zip'
+          Compress-Archive -Path 'dist/bundle/*' -DestinationPath "dist/$asset"
+          $hash = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content "dist/$asset.sha256" "$hash  $asset" -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doubao2api-windows-amd64
+          path: 'dist/doubao2api-windows-amd64.zip*'
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: doubao2api-windows-amd64
+
+      - name: 发布到 GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              doubao2api-windows-amd64.zip doubao2api-windows-amd64.zip.sha256
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+              doubao2api-windows-amd64.zip doubao2api-windows-amd64.zip.sha256
+          fi

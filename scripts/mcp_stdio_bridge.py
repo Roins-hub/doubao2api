@@ -7,7 +7,7 @@
 用法（客户端里配置）：
     command: python
     args:    ["D:\\Project\\workbuddy\\doubao2api\\localtest\\mcp_stdio_bridge.py"]
-    可选环境变量：MCP_HTTP_URL（默认 http://127.0.0.1:8850/mcp）
+    可选环境变量：MCP_HTTP_URL（默认 http://127.0.0.1:8850/mcp）、MCP_HTTP_TOKEN
 """
 import json
 import os
@@ -16,11 +16,14 @@ import urllib.error
 import urllib.request
 
 URL = os.environ.get("MCP_HTTP_URL", "http://127.0.0.1:8850/mcp")
+TOKEN = os.environ.get("MCP_HTTP_TOKEN", "").strip()
 
 
 def forward(req: dict) -> dict | None:
     body = json.dumps(req, ensure_ascii=False).encode()
     r = urllib.request.Request(URL, data=body, headers={"Content-Type": "application/json"})
+    if TOKEN:
+        r.add_unredirected_header("Authorization", f"Bearer {TOKEN}")
     try:
         with urllib.request.urlopen(r, timeout=300) as resp:
             raw = resp.read().decode("utf-8", "ignore").strip()

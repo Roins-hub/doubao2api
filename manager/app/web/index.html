@@ -1022,6 +1022,7 @@ pre{
               <div class="seg" id="snippet-seg">
                 <button class="on" data-s="python" onclick="setSnippet('python')">Python SDK</button>
                 <button data-s="curl" onclick="setSnippet('curl')">cURL</button>
+                <button data-s="anthropic" onclick="setSnippet('anthropic')">Anthropic / Claude</button>
                 <button data-s="env" onclick="setSnippet('env')">环境变量 / Cherry Studio</button>
               </div>
             </div>
@@ -1458,19 +1459,39 @@ async function loadPool() {
   const offN = list.filter(a => a.disabled).length;
   $('#pool-summary').textContent = `总计 ${list.length} · 可用 ${okN} · 冷却 ${coolN} · 停用 ${offN}`;
 
-  const rows = list.map(a => `<tr>
-    <td><strong>${esc(a.name)}</strong>${a.note ? `<div style="font-size:11.5px;color:var(--fg-3)">${esc(a.note)}</div>` : ''}</td>
-    <td>${a.disabled ? '<span class="pill bad"><span class="dot"></span>停用</span>' : (a.cooling ? '<span class="pill warn"><span class="dot"></span>冷却中</span>' : '<span class="pill ok"><span class="dot"></span>可用</span>')}</td>
-    <td>${fmtNum(a.fails || 0)}</td>
-    <td class="mono">${esc(a.device_id || '—')}</td>
-    <td class="mono">${esc(a.reason || '—')}</td>
-    <td><button class="ghost sm" data-checkin="${esc(a.name)}">单独签到</button></td>
-  </tr>`).join('');
-  $('#t-pool').innerHTML = `<thead><tr><th>账号</th><th>状态</th><th>失败次数</th><th>device_id</th><th>原因</th><th>操作</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="6" class="empty">号池为空，请先导入账号</td></tr>'}</tbody>`;
+  const rows = list.map(a => {
+    const coolSec = a.cool_left_ms ? Math.ceil(a.cool_left_ms / 1000) : 0;
+    const statusPill = a.disabled
+      ? '<span class="pill bad"><span class="dot"></span>停用</span>'
+      : (a.cooling ? `<span class="pill warn"><span class="dot"></span>冷却 ${coolSec}s</span>` : '<span class="pill ok"><span class="dot"></span>可用</span>');
+    return `<tr>
+      <td><strong>${esc(a.name)}</strong>${a.note ? `<div style="font-size:11.5px;color:var(--fg-3)">${esc(a.note)}</div>` : ''}</td>
+      <td>${statusPill}</td>
+      <td>${fmtNum(a.in_flight || 0)}</td>
+      <td>${fmtNum(a.fails || 0)}</td>
+      <td class="mono">${esc(a.device_id || '—')}</td>
+      <td class="mono">${esc(a.reason || '—')}</td>
+      <td>
+        <div class="row" style="gap:6px">
+          ${(a.disabled || a.cooling) ? `<button class="soft sm" data-enable="${esc(a.name)}">恢复</button>` : ''}
+          <button class="ghost sm" data-checkin="${esc(a.name)}">单独签到</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+  $('#t-pool').innerHTML = `<thead><tr><th>账号</th><th>状态</th><th>在途</th><th>失败次数</th><th>device_id</th><th>原因</th><th>操作</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="7" class="empty">号池为空，请先导入账号</td></tr>'}</tbody>`;
 }
 
-$('#t-pool').addEventListener('click', e => {
+$('#t-pool').addEventListener('click', async e => {
+  const enBtn = e.target.closest('button[data-enable]');
+  if (enBtn) {
+    const name = enBtn.dataset.enable;
+    const r = await api('/api/pool/' + encodeURIComponent(name) + '/enable', { method: 'POST' });
+    if (r.ok) { toast(`账号「${name}」已恢复可用`); loadPool(); loadOverview(); }
+    else toast('恢复失败: ' + (r.error?.message || '未知错误'), 'err');
+    return;
+  }
   const btn = e.target.closest('button[data-checkin]');
   if (btn) runCheckin(btn.dataset.checkin, btn);
 });
@@ -2135,6 +2156,21 @@ print(resp.choices[0].message.content)`;
   -H "Authorization: Bearer sk-请替换为你生成的密钥" \\
   -d '{
     "model": "deepseek-v4-flash",
+    "stream": true,
+    "messages": [{"role": "user", "content": "你好"}]
+  }'`;
+  } else if (currentSnippet === 'anthropic') {
+    code = `# Anthropic Messages API（支持文本与 thinking 对话，暂不支持 tool_use）
+export ANTHROPIC_BASE_URL="${gw}"
+export ANTHROPIC_API_KEY="sk-请替换为你生成的密钥"
+
+curl ${gw}/v1/messages \\
+  -H "Content-Type: application/json" \\
+  -H "x-api-key: sk-请替换为你生成的密钥" \\
+  -H "anthropic-version: 2023-06-01" \\
+  -d '{
+    "model": "deepseek-v4-flash",
+    "max_tokens": 2048,
     "stream": true,
     "messages": [{"role": "user", "content": "你好"}]
   }'`;

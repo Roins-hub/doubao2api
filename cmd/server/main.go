@@ -16,7 +16,11 @@ import (
 )
 
 func main() {
-	cfgPath := flag.String("config", "config.json", "配置文件路径")
+	defCfg := os.Getenv("DOUBAO2API_CONFIG")
+	if defCfg == "" {
+		defCfg = "config.json"
+	}
+	cfgPath := flag.String("config", defCfg, "配置文件路径（也可用 DOUBAO2API_CONFIG 环境变量）")
 	flag.Parse()
 
 	cfg, err := config.Load(*cfgPath)

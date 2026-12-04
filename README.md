@@ -22,8 +22,11 @@ OpenAI SDK / DSH / Cherry Studio
 
 ### 网关
 
-- `/v1/chat/completions`：流式 + 非流式，OpenAI 协议
-- `/v1/models`：模型清单，带 `context_length` / `max_tokens`
+- `/v1/chat/completions`：流式 + 非流式，完整 OpenAI 协议（首帧 `role: assistant`、`model`、`system_fingerprint`、`stream_options.include_usage` 估算用量尾包）
+- `/v1/messages`：Anthropic Messages 协议兼容（流式 + 非流式 + `thinking` 块 + `x-api-key`；**目前仅支持文本与思考对话，`stop_reason` 恒为 `end_turn`，暂不支持 `tool_use`**）
+- `/v1/models` & `/v1/models/{id}`：模型清单，带 `context_length` / `max_tokens`，自动过滤 `enabled: false`
+- **模型后缀与思考强度开关**：支持 `reasoning_effort`（`none`/`low`/`medium`/`high`/`max`）及免配置模型后缀（`-think` 输出 `<think>` 标签、`-nothink` 关闭思考、`-low`/`-medium`/`-high`/`-max`）
+- **跨域与容器化**：`/v1/*` 默认支持 CORS 预检（可配 `cors.allow_origins`），内置多阶段 `Dockerfile` 与 `docker-compose.yml`
 - **10 个模型可切**：豆包 / DeepSeek / Kimi / GLM，逐个实测过（见下表）
 - **按模型设置上下文**：不同模型窗口不同（256k / 300k），网关按请求模型发送对应 `memory_profile`
 - 请求翻译：`messages[]` → `content_block[block_type=10000]`；`agent_mode=1`、`conversation_mode=2`、`mode_id`、`reasoning_effort`、`model_item_key`
@@ -134,6 +137,21 @@ GW_BASE=http://127.0.0.1:8850 PANEL_AUTH=admin:yourpass \
 
 打开 `http://127.0.0.1:8860` → 「密钥」页生成 key → 「模型」页看清单 → 「测试台」直接对话。
 
+### 4.1 Docker Compose 一键部署（可选）
+
+首次启动前先准备数据目录与强管理凭据（网关与面板默认仅绑定宿主机 `127.0.0.1`，且必须显式设置 `DOUBAO2API_ADMIN_TOKEN` 和 `PANEL_AUTH`；若 `./data/config.json` 尚不存在，容器首次启动会自动初始化默认配置并**清空 `api_keys`**，避免暴露固定示例密钥）：
+
+```bash
+mkdir -p data
+export DOUBAO2API_ADMIN_TOKEN="$(openssl rand -hex 24)"
+export PANEL_AUTH="admin:your-strong-password"
+docker compose up -d --build
+```
+
+启动后请先打开管理面板（`http://127.0.0.1:8860`）在「密钥」页生成业务密钥，再调用 `/v1/*` 接口（如手动复制 `config.example.json`，也请先清空或替换其中的示例 `api_keys`）。
+
+> 如需将网关监听暴露到宿主机非回环网卡，请先在面板创建业务密钥后再设置 `GATEWAY_BIND=0.0.0.0`（管理面板建议保持 `127.0.0.1` 并通过 SSH 隧道或反向代理访问）。
+
 ### 5. 客户端配置
 
 ```bash
@@ -153,8 +171,10 @@ print(c.chat.completions.create(model="kimi-k3.1-pro", messages=[{"role":"user",
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/v1/chat/completions` | OpenAI 兼容对话（流式 / 非流式） |
-| GET | `/v1/models` | 模型清单（含 `context_length`） |
+| POST | `/v1/chat/completions` | OpenAI 兼容对话（流式 / 非流式 / `include_usage`） |
+| POST | `/v1/messages` | Anthropic Messages 兼容对话（流式 / 非流式 / `thinking`，仅文本对话暂不含 `tool_use`） |
+| GET | `/v1/models` | 模型清单（含 `context_length`，过滤停用模型） |
+| GET | `/v1/models/{id}` | 单模型详情 |
 | GET | `/healthz` | 健康检查 |
 | GET | `/admin/status` | 号池状态（回环可免密钥） |
 | GET | `/admin/models` | 模型管理数据（key / item_id / 窗口 / 倍率） |

@@ -55,8 +55,17 @@ type Config struct {
 	APIKeys  []string `json:"api_keys"`
 	LogLevel string   `json:"log_level"`
 	AdminToken string `json:"admin_token"` // 管理接口专用令牌（与业务密钥解耦）
-	Checkin CheckinConfig `json:"checkin"`
+	Checkin     CheckinConfig         `json:"checkin"`
 	ModelParams map[string]ModelParam `json:"model_params"`
+
+	// CORS 跨域配置（默认允许 *，方便浏览器类客户端直连 /v1/*）。
+	CORS struct {
+		Enabled      *bool    `json:"enabled"`
+		AllowOrigins []string `json:"allow_origins"`
+	} `json:"cors"`
+
+	// ReasoningMode 思考过程输出格式："reasoning_content"（默认）或 "think_tag"（<think>...</think>）。
+	ReasoningMode string `json:"reasoning_mode"`
 
 	Upstream struct {
 		ChatURL          string            `json:"chat_url"`
@@ -129,6 +138,9 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() error {
+	if v := os.Getenv("DOUBAO2API_LISTEN"); v != "" {
+		c.Listen = v
+	}
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8850"
 	}
@@ -141,8 +153,20 @@ func (c *Config) applyDefaults() error {
 	if c.MCP.ExecTimeoutSeconds <= 0 {
 		c.MCP.ExecTimeoutSeconds = 30
 	}
+	if v := os.Getenv("DOUBAO2API_LOG_LEVEL"); v != "" {
+		c.LogLevel = v
+	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
+	}
+	if v := os.Getenv("DOUBAO2API_REASONING_MODE"); v != "" {
+		c.ReasoningMode = v
+	}
+	if c.ReasoningMode == "" {
+		c.ReasoningMode = "reasoning_content"
+	}
+	if len(c.CORS.AllowOrigins) == 0 {
+		c.CORS.AllowOrigins = []string{"*"}
 	}
 	if c.Upstream.ChatURL == "" {
 		c.Upstream.ChatURL = "https://www.doubao.com/chat/completion"
@@ -306,6 +330,25 @@ func (c *Config) ModelList() []string {
 		add(k)
 	}
 	return out
+}
+
+// CORSEnabled 是否对 /v1/* 开启 CORS（缺省 true）。
+func (c *Config) CORSEnabled() bool {
+	if c.CORS.Enabled == nil {
+		return true
+	}
+	return *c.CORS.Enabled
+}
+
+// ModelEnabled 返回某模型是否对外暴露（model_params.enabled 缺省 true）。
+func (c *Config) ModelEnabled(name string) bool {
+	if c.ModelParams == nil {
+		return true
+	}
+	if p, ok := c.ModelParams[name]; ok && p.Enabled != nil {
+		return *p.Enabled
+	}
+	return true
 }
 
 // AccountByName 查账号。

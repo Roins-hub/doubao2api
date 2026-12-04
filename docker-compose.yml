@@ -1,0 +1,48 @@
+services:
+  gateway:
+    build: .
+    container_name: doubao2api-gateway
+    restart: unless-stopped
+    ports:
+      # 默认仅绑定宿主机回环地址，避免未加固直接暴露公网；需对外时可设 GATEWAY_BIND=0.0.0.0
+      - "${GATEWAY_BIND:-127.0.0.1}:8850:8850"
+    environment:
+      TZ: Asia/Shanghai
+      DOUBAO2API_CONFIG: /data/config.json
+      DOUBAO2API_ACCOUNTS: /data/accounts.json
+      DOUBAO2API_KEYS: /data/keys.json
+      DOUBAO2API_USAGE: /data/usage.jsonl
+      # 必须显式配置强随机管理令牌（可在 .env 或启动环境中设置），拒绝使用默认弱凭据
+      DOUBAO2API_ADMIN_TOKEN: "${DOUBAO2API_ADMIN_TOKEN:?请先设置 DOUBAO2API_ADMIN_TOKEN 环境变量}"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8850/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  panel:
+    image: python:3.12-slim
+    container_name: doubao2api-panel
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    ports:
+      # 管理面板默认仅绑定宿主机回环地址（127.0.0.1），建议通过 SSH 隧道或反代访问
+      - "${PANEL_BIND:-127.0.0.1}:8860:8860"
+    working_dir: /panel
+    environment:
+      TZ: Asia/Shanghai
+      GW_BASE: http://gateway:8850
+      GW_ADMIN_TOKEN: "${DOUBAO2API_ADMIN_TOKEN:?请先设置 DOUBAO2API_ADMIN_TOKEN 环境变量}"
+      ACCOUNTS_FILE: /data/accounts.json
+      DB_PATH: /data/panel.db
+      # 必须显式配置面板登录账密（格式 user:pass），拒绝使用默认弱凭据
+      PANEL_AUTH: "${PANEL_AUTH:?请先设置 PANEL_AUTH 环境变量（格式 user:pass）}"
+    volumes:
+      - ./manager:/panel:ro
+      - ./data:/data
+    command: >
+      sh -c "pip install --no-cache-dir fastapi 'uvicorn[standard]' &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8860"

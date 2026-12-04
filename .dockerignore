@@ -1,0 +1,13 @@
+.git
+.github
+localtest
+capture
+*.har
+*.db
+*.sqlite
+config.json
+accounts.json
+keys.json
+usage.jsonl
+__pycache__
+*.pyc

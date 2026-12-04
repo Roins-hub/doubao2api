@@ -84,7 +84,9 @@ func New(cfg *config.Config) *Server {
 	}
 	s.loadKeys()
 	s.mux.HandleFunc("POST /v1/chat/completions", s.withAuth(s.chatCompletions))
+	s.mux.HandleFunc("POST /v1/messages", s.withAuth(s.anthropicMessages))
 	s.mux.HandleFunc("GET /v1/models", s.withAuth(s.models))
+	s.mux.HandleFunc("GET /v1/models/{id}", s.withAuth(s.modelByID))
 	s.loadAccountsFile() // 启动时加载 accounts.json（面板写入的账号）
 	go s.checkinLoop()   // 每日自动签到
 	s.mux.HandleFunc("GET /healthz", s.healthz)
@@ -109,11 +111,76 @@ func New(cfg *config.Config) *Server {
 	s.mux.HandleFunc("DELETE /admin/accounts", s.withAuth(s.adminDelete))
 	s.mux.HandleFunc("POST /admin/accounts/qr", s.withAuth(s.qrStart))
 	s.mux.HandleFunc("GET /admin/accounts/qr", s.withAuth(s.qrPoll))
+	s.mux.HandleFunc("/", s.notFound)
 	return s
 }
 
-// ServeHTTP 实现 http.Handler。
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.ServeHTTP(w, r) }
+// ServeHTTP 实现 http.Handler：先处理 /v1/* 跨域预检，再分发路由。
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.applyCORS(w, r) {
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) applyCORS(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.HasPrefix(r.URL.Path, "/v1/") || !s.cfg.CORSEnabled() {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	h := w.Header()
+	h.Add("Vary", "Origin")
+	allowed := ""
+	for _, o := range s.cfg.CORS.AllowOrigins {
+		o = strings.TrimSpace(o)
+		if o == "*" {
+			allowed = "*"
+			break
+		}
+		if strings.EqualFold(strings.TrimRight(o, "/"), origin) {
+			allowed = origin
+			break
+		}
+	}
+	preflight := r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != ""
+	if allowed == "" {
+		if preflight {
+			w.WriteHeader(http.StatusForbidden)
+			return true
+		}
+		return false
+	}
+	h.Set("Access-Control-Allow-Origin", allowed)
+	if !preflight {
+		return false
+	}
+	reqHeaders := r.Header.Get("Access-Control-Request-Headers")
+	if reqHeaders == "" {
+		reqHeaders = "Authorization, Content-Type, X-API-Key, Anthropic-Version"
+	}
+	h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	h.Set("Access-Control-Allow-Headers", reqHeaders)
+	h.Set("Access-Control-Max-Age", "86400")
+	w.WriteHeader(http.StatusNoContent)
+	return true
+}
+
+func isAnthropicPath(p string) bool { return strings.HasPrefix(p, "/v1/messages") }
+
+func replyErr(w http.ResponseWriter, r *http.Request, status int, msg, code, typ string) {
+	if isAnthropicPath(r.URL.Path) {
+		writeAnthropicErr(w, status, msg)
+		return
+	}
+	writeErr(w, status, msg, code, typ)
+}
+
+func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
+	replyErr(w, r, http.StatusNotFound, "接口不存在或方法不支持: "+r.Method+" "+r.URL.Path, "not_found", "invalid_request_error")
+}
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -147,10 +214,10 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		empty := len(keysDB) == 0
 		keyMu.RUnlock()
 		if empty {
-			writeErr(w, http.StatusUnauthorized, "尚未创建任何密钥，请在管理面板「密钥」页生成", "no_keys", "invalid_request_error")
+			replyErr(w, r, http.StatusUnauthorized, "尚未创建任何密钥，请在管理面板「密钥」页生成", "no_keys", "invalid_request_error")
 			return
 		}
-		writeErr(w, http.StatusUnauthorized, "invalid api key", "invalid_api_key", "invalid_request_error")
+		replyErr(w, r, http.StatusUnauthorized, "invalid api key", "invalid_api_key", "invalid_request_error")
 	}
 }
 
@@ -179,14 +246,19 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) modelEnabled(name string) bool {
-	if s.cfg.ModelParams == nil {
-		return true
+func (s *Server) modelEnabled(name string) bool { return s.cfg.ModelEnabled(name) }
+
+func (s *Server) modelItem(m string) map[string]any {
+	item := map[string]any{"id": m, "object": "model", "created": s.upAt.Unix(), "owned_by": "doubao"}
+	win := s.cfg.WorkMode.TotalWindow
+	if mp, ok := s.cfg.ModelParams[m]; ok && mp.TotalWindowSize != "" {
+		win = mp.TotalWindowSize
 	}
-	if p, ok := s.cfg.ModelParams[name]; ok && p.Enabled != nil {
-		return *p.Enabled
+	if n, err := parseInt(win); err == nil && n > 0 {
+		item["context_length"] = n
+		item["max_tokens"] = n
 	}
-	return true
+	return item
 }
 
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
@@ -196,18 +268,20 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		if !s.modelEnabled(m) {
 			continue
 		}
-		item := map[string]any{"id": m, "object": "model", "created": s.upAt.Unix(), "owned_by": "doubao"}
-		win := s.cfg.WorkMode.TotalWindow
-		if mp, ok := s.cfg.ModelParams[m]; ok && mp.TotalWindowSize != "" {
-			win = mp.TotalWindowSize
-		}
-		if n, err := parseInt(win); err == nil && n > 0 {
-			item["context_length"] = n
-			item["max_tokens"] = n
-		}
-		data = append(data, item)
+		data = append(data, s.modelItem(m))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+func (s *Server) modelByID(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	for _, m := range s.cfg.ModelList() {
+		if m == id && s.modelEnabled(m) {
+			writeJSON(w, http.StatusOK, s.modelItem(m))
+			return
+		}
+	}
+	writeErr(w, http.StatusNotFound, "模型不存在: "+id, "model_not_found", "invalid_request_error")
 }
 
 // estimateTokens 按输出字符 ÷1.7 估算 token。
@@ -222,9 +296,109 @@ func estimateTokens(s string) int {
 	return n
 }
 
-func (s *Server) buildChatBody(req *doubao.ChatRequest, modelKey, effort, convID, uk string, acct config.Account) ([]byte, error) {
+func estimatePromptTokens(msgs []doubao.Msg) int {
+	total := 0
+	for _, m := range msgs {
+		total += estimateTokens(m.Text())
+	}
+	return total
+}
+
+const systemFingerprint = "fp_doubao2api"
+
+type modelModifiers struct {
+	displayModel   string
+	baseModel      string
+	effortOverride string
+	thinkTag       bool
+}
+
+func (s *Server) isKnownModel(name string) bool {
+	if _, ok := s.cfg.ModelAliases[name]; ok {
+		return true
+	}
+	for _, m := range s.cfg.Models {
+		if m == name {
+			return true
+		}
+	}
+	return name == s.cfg.DefaultModel
+}
+
+func (s *Server) parseModelModifiers(rawModel string) modelModifiers {
+	m := strings.TrimSpace(rawModel)
+	if m == "" {
+		m = s.cfg.DefaultModel
+	}
+	res := modelModifiers{
+		displayModel: m,
+		baseModel:    m,
+		thinkTag:     strings.EqualFold(s.cfg.ReasoningMode, "think_tag"),
+	}
+	if s.isKnownModel(m) {
+		return res
+	}
+	suffixes := []struct {
+		sfx      string
+		effort   string
+		thinkTag bool
+	}{
+		{"-thinking", "4", true},
+		{"-think", "4", true},
+		{"-no-think", "0", false},
+		{"-nothink", "0", false},
+		{"-max", "4", false},
+		{"-high", "3", false},
+		{"-medium", "2", false},
+		{"-low", "1", false},
+	}
+	lower := strings.ToLower(m)
+	for _, item := range suffixes {
+		if strings.HasSuffix(lower, item.sfx) && len(m) > len(item.sfx) {
+			cand := m[:len(m)-len(item.sfx)]
+			if s.isKnownModel(cand) {
+				res.baseModel = cand
+				res.effortOverride = item.effort
+				if item.thinkTag {
+					res.thinkTag = true
+				}
+				break
+			}
+		}
+	}
+	return res
+}
+
+type chatDispatchOpts struct {
+	displayModel string
+	baseModel    string
+	effort       string
+	thinkTag     bool
+	maxTokens    int
+	promptTokens int
+	includeUsage bool
+	started      time.Time
+	emit         func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool)
+}
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			replyErr(w, r, http.StatusRequestEntityTooLarge, "请求体超过 32MB 上限", "request_too_large", "invalid_request_error")
+		} else {
+			replyErr(w, r, http.StatusBadRequest, "读取请求体失败: "+err.Error(), "bad_body", "invalid_request_error")
+		}
+		return nil, false
+	}
+	return raw, true
+}
+
+func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account) ([]byte, error) {
 	memProfile, winSize := s.cfg.WorkMode.MemoryProfile, s.cfg.WorkMode.TotalWindow
-	if mp, ok := s.modelParamFor(req.Model, modelKey); ok {
+	if mp, ok := s.modelParamFor(baseModel, modelKey); ok {
 		if mp.MemoryProfile != "" {
 			memProfile = mp.MemoryProfile
 		}
@@ -258,15 +432,8 @@ func (s *Server) buildChatBody(req *doubao.ChatRequest, modelKey, effort, convID
 // chatCompletions 主入口。
 func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			writeErr(w, http.StatusRequestEntityTooLarge, "请求体超过 32MB 上限", "request_too_large", "invalid_request_error")
-		} else {
-			writeErr(w, http.StatusBadRequest, "读取请求体失败: "+err.Error(), "bad_body", "invalid_request_error")
-		}
+	raw, ok := readBody(w, r)
+	if !ok {
 		return
 	}
 	var req doubao.ChatRequest
@@ -274,19 +441,41 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error(), "bad_json", "invalid_request_error")
 		return
 	}
-	if req.Model == "" {
-		req.Model = s.cfg.DefaultModel
+	mod := s.parseModelModifiers(req.Model)
+	if !s.modelEnabled(mod.baseModel) {
+		writeErr(w, http.StatusNotFound, "模型已停用: "+mod.displayModel, "model_disabled", "invalid_request_error")
+		return
 	}
-	modelKey := s.cfg.ResolveModel(req.Model)
-	effort := effortOr(normalizeEffort(req.ReasoningEffort), s.cfg.WorkMode.ReasoningEffort)
+	if req.Model == "" {
+		req.Model = mod.displayModel
+	}
+	effort := normalizeEffort(req.ReasoningEffort)
+	if effort == "" {
+		effort = mod.effortOverride
+	}
+	effort = effortOr(effort, s.cfg.WorkMode.ReasoningEffort)
 
-	convKey := conversationKey(&req, raw)
+	s.dispatchChat(w, r, &req, raw, chatDispatchOpts{
+		displayModel: mod.displayModel,
+		baseModel:    mod.baseModel,
+		effort:       effort,
+		thinkTag:     mod.thinkTag,
+		promptTokens: estimatePromptTokens(req.Messages),
+		includeUsage: req.StreamOpts != nil && req.StreamOpts.IncludeUsage,
+		started:      started,
+	})
+}
+
+// dispatchChat 统一选号、换号重试与在途计数（供 OpenAI /v1/chat/completions 与 Anthropic /v1/messages 共用）。
+func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest, raw []byte, opt chatDispatchOpts) {
+	modelKey := s.cfg.ResolveModel(opt.baseModel)
+	convKey := conversationKey(req, raw)
 	st := s.getConv(convKey)
 
 	// 先校验请求体合法性，避免参数错误时被吞成 503
-	probeBody, err := s.buildChatBody(&req, modelKey, effort, "", "probe", config.Account{})
+	probeBody, err := s.buildChatBody(req, opt.baseModel, modelKey, opt.effort, "", "probe", config.Account{})
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
+		replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 		return
 	}
 
@@ -322,14 +511,14 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		uk := newUUID()
 		agentKeyByConv.Store(convKey, uk)
 
-		body, err := s.buildChatBody(&req, modelKey, effort, convID, uk, acct)
+		body, err := s.buildChatBody(req, opt.baseModel, modelKey, opt.effort, convID, uk, acct)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
+			replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 			return
 		}
 
 		s.pool.Acquire(name)
-		status, retry, errMsg := s.forward(w, r, &req, body, acct, convKey, uk, started)
+		status, retry, errMsg := s.forward(w, r, req, body, acct, convKey, uk, opt)
 		s.pool.Release(name)
 
 		if errMsg != "" {
@@ -350,11 +539,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		lastMsg = "所有豆包账号均不可用"
 	}
 	logf("failed model=%s tried=%d msg=%s", modelKey, len(tried), lastMsg)
-	writeErr(w, http.StatusServiceUnavailable, lastMsg, "no_available_account", "api_error")
+	replyErr(w, r, http.StatusServiceUnavailable, lastMsg, "no_available_account", "api_error")
 }
 
 // doUpstreamPost 发向上游 /chat/completion 并统一做错误分级（401/403 停用、429 冷却、5xx 短冷却）。
-func (s *Server) doUpstreamPost(ctx context.Context, w http.ResponseWriter, body []byte, acct config.Account) (*http.Response, int, bool, string) {
+func (s *Server) doUpstreamPost(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, acct config.Account) (*http.Response, int, bool, string) {
 	target, err := s.buildURL(acct)
 	if err != nil {
 		logf("build_url_error acct=%s err=%v", acct.Name, err)
@@ -398,7 +587,7 @@ func (s *Server) doUpstreamPost(ctx context.Context, w http.ResponseWriter, body
 			s.pool.NoteOverload(acct.Name)
 			return nil, 0, true, fmt.Sprintf("上游服务异常 (HTTP %d)", resp.StatusCode)
 		}
-		writeErr(w, resp.StatusCode, msg, "upstream_error", "api_error")
+		replyErr(w, r, resp.StatusCode, msg, "upstream_error", "api_error")
 		return nil, resp.StatusCode, false, msg
 	}
 	return resp, http.StatusOK, false, ""
@@ -406,29 +595,34 @@ func (s *Server) doUpstreamPost(ctx context.Context, w http.ResponseWriter, body
 
 // forward 单次转发；返回 (httpStatus, 是否可换号重试, 错误摘要)。
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest,
-	body []byte, acct config.Account, convKey, uk string, started time.Time) (int, bool, string) {
+	body []byte, acct config.Account, convKey, uk string, opt chatDispatchOpts) (int, bool, string) {
 
-	if s.agentBridgeEnabled() && req.Stream {
-		return s.forwardAgentWithTools(w, r, req, body, acct, convKey, uk, started)
+	if opt.emit == nil && s.agentBridgeEnabled() && req.Stream {
+		return s.forwardAgentWithTools(w, r, req, body, acct, convKey, uk, opt)
 	}
 
-	resp, st, retry, errMsg := s.doUpstreamPost(r.Context(), w, body, acct)
+	resp, st, retry, errMsg := s.doUpstreamPost(r.Context(), w, r, body, acct)
 	if resp == nil {
 		return st, retry, errMsg
 	}
 	defer resp.Body.Close()
 
-	if req.Stream {
-		code, rt := s.streamOut(w, r, resp.Body, convKey, acct.Name, req.Model, started)
+	if opt.emit != nil {
+		code, rt := opt.emit(w, r, resp.Body, convKey, acct)
 		return code, rt, ""
 	}
-	code, rt := s.wholeOut(w, r, resp.Body, convKey, req, acct.Name, started)
+	if req.Stream {
+		code, rt := s.streamOut(w, r, resp.Body, convKey, acct.Name, opt)
+		return code, rt, ""
+	}
+	code, rt := s.wholeOut(w, r, resp.Body, convKey, req, acct.Name, opt)
 	return code, rt, ""
 }
 
-// sink 把 SSE 事件转发到 channel。
+// sink 把 SSE 事件转发到 channel；done 关闭后不再阻塞写端（防止提前截断/断连泄漏协程）。
 type sink struct {
 	ch     chan ev
+	done   <-chan struct{}
 	final  strings.Builder
 	reason strings.Builder
 }
@@ -449,13 +643,24 @@ const (
 	evFinish
 )
 
-func (s *sink) OnText(t string)                    { s.final.WriteString(t); s.ch <- ev{kind: evText, text: t} }
-func (s *sink) OnReasoning(t string)               { s.reason.WriteString(t); s.ch <- ev{kind: evReason, text: t} }
-func (s *sink) OnConversation(c, sec string)       { s.ch <- ev{kind: evConv, conv: c, section: sec} }
-func (s *sink) OnFinish(endType int, brief string) { s.ch <- ev{kind: evFinish, endType: endType, brief: brief} }
+func (s *sink) send(e ev) {
+	if s.done == nil {
+		s.ch <- e
+		return
+	}
+	select {
+	case s.ch <- e:
+	case <-s.done:
+	}
+}
 
-// streamOut 流式输出。
-func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct, model string, started time.Time) (int, bool) {
+func (s *sink) OnText(t string)                    { s.final.WriteString(t); s.send(ev{kind: evText, text: t}) }
+func (s *sink) OnReasoning(t string)               { s.reason.WriteString(t); s.send(ev{kind: evReason, text: t}) }
+func (s *sink) OnConversation(c, sec string)       { s.send(ev{kind: evConv, conv: c, section: sec}) }
+func (s *sink) OnFinish(endType int, brief string) { s.send(ev{kind: evFinish, endType: endType, brief: brief}) }
+
+// streamOut OpenAI 流式输出（首帧 role / model / system_fingerprint / 可选 <think> / include_usage）。
+func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct string, opt chatDispatchOpts) (int, bool) {
 	hdr := w.Header()
 	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
 	hdr.Set("Cache-Control", "no-cache")
@@ -477,13 +682,24 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 	hb := time.Duration(s.cfg.Upstream.HeartbeatSeconds) * time.Second
 	ticker := time.NewTicker(hb)
 	defer ticker.Stop()
+
 	wrote := false
+	thinkOpened := false
 	finishReason := "stop"
+
+	closeThink := func() {
+		if thinkOpened {
+			thinkOpened = false
+			writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "\n</think>\n\n"}, nil, nil)
+		}
+	}
+
+	writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"role": "assistant", "content": ""}, nil, nil)
 
 	for {
 		select {
 		case <-r.Context().Done():
-			logf("client_gone acct=%s elapsed=%s", acct, time.Since(started).Round(time.Millisecond))
+			logf("client_gone acct=%s elapsed=%s", acct, time.Since(opt.started).Round(time.Millisecond))
 			return 0, false
 		case <-ticker.C:
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
@@ -494,41 +710,59 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 			}
 		case e, ok := <-sk.ch:
 			if !ok {
+				closeThink()
 				if !wrote && sk.final.Len() == 0 {
-					writeChunkModel(w, fl, id, created, model, map[string]any{"content": "(空响应)"}, nil)
+					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "(空响应)"}, nil, nil)
 				}
-				writeChunkModel(w, fl, id, created, model, map[string]any{}, &finishReason)
+				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{}, &finishReason, nil)
+				if opt.includeUsage {
+					compTok := estimateTokens(sk.final.String() + sk.reason.String())
+					writeOpenAIChunk(w, fl, id, created, opt.displayModel, nil, nil, map[string]any{
+						"prompt_tokens":     opt.promptTokens,
+						"completion_tokens": compTok,
+						"total_tokens":      opt.promptTokens + compTok,
+					})
+				}
 				_, _ = io.WriteString(w, "data: [DONE]\n\n")
 				if fl != nil {
 					fl.Flush()
 				}
 				chars := utf8.RuneCountInString(sk.final.String())
-				logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct, model, time.Since(started).Round(time.Millisecond), chars)
-				s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(started)/time.Millisecond))
+				logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
+				s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
 				return http.StatusOK, false
 			}
 			switch e.kind {
 			case evText:
+				closeThink()
 				wrote = true
-				writeChunkModel(w, fl, id, created, model, map[string]any{"content": e.text}, nil)
+				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": e.text}, nil, nil)
 			case evReason:
-				writeChunkModel(w, fl, id, created, model, map[string]any{"reasoning_content": e.text}, nil)
+				if opt.thinkTag {
+					if !thinkOpened {
+						thinkOpened = true
+						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "<think>\n"}, nil, nil)
+					}
+					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": e.text}, nil, nil)
+				} else {
+					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"reasoning_content": e.text}, nil, nil)
+				}
 			case evConv:
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
-				// 无 CHUNK_DELTA 正文时用 SSE_REPLY_END.brief 兜底
 				if e.brief != "" && !wrote && sk.final.Len() == 0 {
+					closeThink()
 					wrote = true
 					sk.final.WriteString(e.brief)
-					writeChunkModel(w, fl, id, created, model, map[string]any{"content": e.brief}, nil)
+					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": e.brief}, nil, nil)
 				}
 			}
 		}
 	}
 }
 
-// wholeOut 非流式输出（保留 SSE_ACK 会话复用、输出 reasoning_content 与估算 usage）。
-func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, req *doubao.ChatRequest, acct string, started time.Time) (int, bool) {
+// wholeOut 非流式输出（保留 SSE_ACK 会话复用、输出 reasoning_content / <think> 与估算 usage）。
+func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, req *doubao.ChatRequest, acct string, opt chatDispatchOpts) (int, bool) {
 	sk := &sink{ch: make(chan ev, 256)}
 	var briefFallback string
 	done := make(chan struct{})
@@ -563,33 +797,34 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 	}
 	msg := map[string]any{"role": "assistant", "content": text}
 	if reasoning != "" {
-		msg["reasoning_content"] = reasoning
-	}
-	promptTok := 0
-	for _, m := range req.Messages {
-		promptTok += estimateTokens(m.Text())
+		if opt.thinkTag {
+			msg["content"] = "<think>\n" + reasoning + "\n</think>\n\n" + text
+		} else {
+			msg["reasoning_content"] = reasoning
+		}
 	}
 	compTok := estimateTokens(text + reasoning)
 	resp := map[string]any{
-		"id":      "chatcmpl-" + shortHash(convKey+newUUID()),
-		"object":  "chat.completion",
-		"created": time.Now().Unix(),
-		"model":   req.Model,
+		"id":                 "chatcmpl-" + shortHash(convKey+newUUID()),
+		"object":             "chat.completion",
+		"created":            time.Now().Unix(),
+		"model":              opt.displayModel,
+		"system_fingerprint": systemFingerprint,
 		"choices": []any{map[string]any{
 			"index":         0,
 			"message":       msg,
 			"finish_reason": "stop",
 		}},
 		"usage": map[string]any{
-			"prompt_tokens":     promptTok,
+			"prompt_tokens":     opt.promptTokens,
 			"completion_tokens": compTok,
-			"total_tokens":      promptTok + compTok,
+			"total_tokens":      opt.promptTokens + compTok,
 		},
 	}
 	writeJSON(w, http.StatusOK, resp)
 	chars := utf8.RuneCountInString(text)
-	logf("ok acct=%s model=%s stream=false latency=%s chars=%d", acct, req.Model, time.Since(started).Round(time.Millisecond), chars)
-	s.recordUsage(apiKeyFrom(r.Context()), req.Model, chars, http.StatusOK, int(time.Since(started)/time.Millisecond))
+	logf("ok acct=%s model=%s stream=false latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
+	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
 	return http.StatusOK, false
 }
 
@@ -704,16 +939,30 @@ func (s *Server) setConv(k, conv, section, account string) {
 
 // ---------- 输出辅助 ----------
 
-func writeChunkModel(w http.ResponseWriter, fl http.Flusher, id string, created int64, model string, delta map[string]any, finish *string) {
+func writeOpenAIChunk(w http.ResponseWriter, fl http.Flusher, id string, created int64, model string,
+	delta map[string]any, finish *string, usage map[string]any) {
 	chunk := map[string]any{
-		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-		"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
+		"id":                 id,
+		"object":             "chat.completion.chunk",
+		"created":            created,
+		"model":              model,
+		"system_fingerprint": systemFingerprint,
+	}
+	if usage != nil {
+		chunk["choices"] = []any{}
+		chunk["usage"] = usage
+	} else {
+		chunk["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}
 	}
 	b, _ := json.Marshal(chunk)
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 	if fl != nil {
 		fl.Flush()
 	}
+}
+
+func writeChunkModel(w http.ResponseWriter, fl http.Flusher, id string, created int64, model string, delta map[string]any, finish *string) {
+	writeOpenAIChunk(w, fl, id, created, model, delta, finish, nil)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

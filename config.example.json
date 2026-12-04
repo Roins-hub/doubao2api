@@ -4,6 +4,11 @@
     "sk-downstream-change-me"
   ],
   "log_level": "info",
+  "reasoning_mode": "reasoning_content",
+  "cors": {
+    "enabled": true,
+    "allow_origins": ["*"]
+  },
   "upstream": {
     "chat_url": "https://www.doubao.com/chat/completion",
     "timeout_seconds": 300,

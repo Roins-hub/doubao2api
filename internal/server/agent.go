@@ -435,7 +435,7 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 // 命中 IDE 工具就中断上游流、把工具作为 OpenAI tool_calls 返回给客户端。
 // 返回 (httpStatus, retry, errMsg)，不再在出错时回退重发重复请求。
 func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest,
-	body []byte, acct config.Account, convKey, uk string, started time.Time) (int, bool, string) {
+	body []byte, acct config.Account, convKey, uk string, opt chatDispatchOpts) (int, bool, string) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -460,7 +460,7 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	}
 	agentPut(convKey, sess)
 
-	resp, st, retry, errMsg := s.doUpstreamPost(ctx, w, body, acct)
+	resp, st, retry, errMsg := s.doUpstreamPost(ctx, w, r, body, acct)
 	if resp == nil {
 		return st, retry, errMsg
 	}
@@ -475,8 +475,8 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	fl, _ := w.(http.Flusher)
 
 	id := "chatcmpl-" + shortHash(uk+acct.Name)
-	created := started.Unix()
-	model := req.Model
+	created := opt.started.Unix()
+	model := opt.displayModel
 
 	// 轮询工具队列
 	var pending pendingCall
@@ -511,15 +511,24 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	defer ticker.Stop()
 
 	wrote := false
+	thinkOpened := false
 	convID := ""
 	sectionID := ""
+
+	closeThink := func() {
+		if thinkOpened {
+			thinkOpened = false
+			writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "\n</think>\n\n"}, nil, nil)
+		}
+	}
+	writeOpenAIChunk(w, fl, id, created, model, map[string]any{"role": "assistant", "content": ""}, nil, nil)
 
 	for {
 		select {
 		case <-r.Context().Done():
 			close(done)
 			<-pollDone
-			logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(started).Round(time.Millisecond))
+			logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(opt.started).Round(time.Millisecond))
 			return 0, false, ""
 		case <-ticker.C:
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
@@ -536,10 +545,19 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 			}
 			switch e.kind {
 			case evText:
+				closeThink()
 				wrote = true
-				writeChunkModel(w, fl, id, created, model, map[string]any{"content": e.text}, nil)
+				writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.text}, nil, nil)
 			case evReason:
-				writeChunkModel(w, fl, id, created, model, map[string]any{"reasoning_content": e.text}, nil)
+				if opt.thinkTag {
+					if !thinkOpened {
+						thinkOpened = true
+						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "<think>\n"}, nil, nil)
+					}
+					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.text}, nil, nil)
+				} else {
+					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"reasoning_content": e.text}, nil, nil)
+				}
 			case evConv:
 				if e.conv != "" {
 					convID = e.conv
@@ -550,9 +568,10 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 				}
 			case evFinish:
 				if e.brief != "" && !wrote && sk.final.Len() == 0 {
+					closeThink()
 					wrote = true
 					sk.final.WriteString(e.brief)
-					writeChunkModel(w, fl, id, created, model, map[string]any{"content": e.brief}, nil)
+					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.brief}, nil, nil)
 				}
 			}
 		}
@@ -561,6 +580,7 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 finish:
 	close(done)
 	<-pollDone
+	closeThink()
 
 	if convID != "" {
 		s.setConv(convKey, convID, sectionID, acct.Name)
@@ -576,34 +596,50 @@ finish:
 		sess.Pending = append(sess.Pending, pc)
 		sess.mu.Unlock()
 		agentPut(convKey, sess)
-		writeChunkModel(w, fl, id, created, model, map[string]any{
+		writeOpenAIChunk(w, fl, id, created, model, map[string]any{
 			"tool_calls": []any{map[string]any{
 				"index": 0, "id": pc.ToolCallID, "type": "function",
 				"function": map[string]any{"name": pc.Name, "arguments": pc.Arguments()},
 			}},
-		}, nil)
+		}, nil, nil)
 		fin := "tool_calls"
-		writeChunkModel(w, fl, id, created, model, map[string]any{}, &fin)
+		writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
+		if opt.includeUsage {
+			compTok := estimateTokens(sk.final.String() + sk.reason.String())
+			writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
+				"prompt_tokens":     opt.promptTokens,
+				"completion_tokens": compTok,
+				"total_tokens":      opt.promptTokens + compTok,
+			})
+		}
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		if fl != nil {
 			fl.Flush()
 		}
 		logf("agent_tool_call name=%s id=%s conv=%s", pc.Name, pc.ToolCallID, convKey)
-		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(started)/time.Millisecond))
+		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
 		return http.StatusOK, false, ""
 	}
 
 	if !wrote && sk.final.Len() == 0 {
-		writeChunkModel(w, fl, id, created, model, map[string]any{"content": "(空响应)"}, nil)
+		writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "(空响应)"}, nil, nil)
 	}
 	fin := "stop"
-	writeChunkModel(w, fl, id, created, model, map[string]any{}, &fin)
+	writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
+	if opt.includeUsage {
+		compTok := estimateTokens(sk.final.String() + sk.reason.String())
+		writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
+			"prompt_tokens":     opt.promptTokens,
+			"completion_tokens": compTok,
+			"total_tokens":      opt.promptTokens + compTok,
+		})
+	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if fl != nil {
 		fl.Flush()
 	}
-	logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct.Name, model, time.Since(started).Round(time.Millisecond), chars)
-	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(started)/time.Millisecond))
+	logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct.Name, model, time.Since(opt.started).Round(time.Millisecond), chars)
+	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
 	return http.StatusOK, false, ""
 }
 

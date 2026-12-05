@@ -158,7 +158,7 @@ func BuildToolPrompt(tools []ToolDef, toolChoice string) string {
 	b.WriteString(ToolCallOpenTag + "\n")
 	b.WriteString(`{"name": "工具名", "arguments": {"参数名": "参数值"}}` + "\n")
 	b.WriteString(ToolCallCloseTag + "\n")
-	b.WriteString("4. arguments 必须是合法 JSON 对象，工具名必须与 <available_tools> 完全一致（保留所有下划线如 __），不要在标签外重复输出 JSON；若不需要调用工具，请直接用纯文本回答，不要输出 " + ToolCallOpenTag + " 标签。\n")
+	b.WriteString("4. arguments 必须是合法 JSON 对象（字符串内反斜杠如 \\\\s、\\\\d、\\\\n 请双写转义），工具名必须与 <available_tools> 完全一致（保留所有下划线如 __），不要在标签外重复输出 JSON；若不需要调用工具，请直接用纯文本回答，不要输出 " + ToolCallOpenTag + " 标签。\n")
 
 	if toolChoice == "required" {
 		b.WriteString("5. 【强制要求】本轮必须至少调用一个 <available_tools> 中的工具。\n")
@@ -309,6 +309,29 @@ func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
 		return nil
 	}
 
+	if calls := f.parseCallJSON(s); len(calls) > 0 {
+		return calls
+	}
+	// 容错修复：模型在 shell/正则命令里常漏转义 \s、\d、\w、\'、\$、真实换行或尾随逗号
+	repaired := repairToolJSON(s)
+	if calls := f.parseCallJSON(repaired); len(calls) > 0 {
+		return calls
+	}
+	// 容错截取：剥离标签内偶发的前后杂散文字，并尝试补全缺失的末尾闭合花括号
+	if sub := extractJSONEnvelope(repaired); sub != "" && sub != repaired {
+		if calls := f.parseCallJSON(sub); len(calls) > 0 {
+			return calls
+		}
+	}
+	if balanced := balanceTrailingBraces(repaired); balanced != repaired {
+		if calls := f.parseCallJSON(balanced); len(calls) > 0 {
+			return calls
+		}
+	}
+	return nil
+}
+
+func (f *ToolStreamFilter) parseCallJSON(s string) []ParsedToolCall {
 	var single rawCallObj
 	if json.Unmarshal([]byte(s), &single) == nil && strings.TrimSpace(single.Name) != "" {
 		if c, ok := f.normalizeCall(single); ok {
@@ -325,9 +348,159 @@ func (f *ToolStreamFilter) parsePayload(raw string) []ParsedToolCall {
 				out = append(out, c)
 			}
 		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+
+	// 兼容连续拼接多个 JSON 对象：{...}\n{...}
+	dec := json.NewDecoder(strings.NewReader(s))
+	var out []ParsedToolCall
+	for {
+		var item rawCallObj
+		if err := dec.Decode(&item); err != nil {
+			break
+		}
+		if c, ok := f.normalizeCall(item); ok {
+			out = append(out, c)
+		}
+	}
+	if len(out) > 0 {
 		return out
 	}
 	return nil
+}
+
+func isHex4(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// repairToolJSON 修复模型在工具调用 JSON 中常见的轻微语法错误：
+// 1. 字符串内非法转义（如正则/Shell 里的 \s、\d、\w、\.、\+、\'、\$、\1、非 4 位十六进制 \u 等）自动补为 \\X；
+// 2. 字符串内未转义的真实换行/回车/制表符及控制字符自动转为 \n/\r/\t/\u00XX；
+// 3. 对象/数组末尾多余的尾随逗号自动剔除。
+func repairToolJSON(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	inStr := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !inStr {
+			if ch == '"' {
+				inStr = true
+				b.WriteByte(ch)
+				continue
+			}
+			if ch == ',' {
+				j := i + 1
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+					j++
+				}
+				if j < len(s) && (s[j] == '}' || s[j] == ']') {
+					continue
+				}
+			}
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '"' {
+			inStr = false
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '\\' {
+			if i+1 >= len(s) {
+				b.WriteString(`\\`)
+				continue
+			}
+			next := s[i+1]
+			switch next {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				b.WriteByte('\\')
+				b.WriteByte(next)
+				i++
+			case 'u':
+				if i+5 < len(s) && isHex4(s[i+2:i+6]) {
+					b.WriteString(s[i : i+6])
+					i += 5
+				} else {
+					b.WriteString(`\\u`)
+					i++
+				}
+			default:
+				b.WriteString(`\\`)
+				b.WriteByte(next)
+				i++
+			}
+			continue
+		}
+		switch ch {
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if ch < 0x20 {
+				b.WriteString(fmt.Sprintf(`\u%04x`, ch))
+			} else {
+				b.WriteByte(ch)
+			}
+		}
+	}
+	return b.String()
+}
+
+func extractJSONEnvelope(s string) string {
+	start := strings.IndexAny(s, "{[")
+	if start < 0 {
+		return ""
+	}
+	end := strings.LastIndexAny(s, "}]")
+	if end <= start {
+		return ""
+	}
+	return strings.TrimSpace(s[start : end+1])
+}
+
+func balanceTrailingBraces(s string) string {
+	inStr, esc := false, false
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+		}
+	}
+	if !inStr && depth > 0 && depth <= 3 {
+		return s + strings.Repeat("}", depth)
+	}
+	return s
 }
 
 type rawCallObj struct {
@@ -388,7 +561,7 @@ func normalizeJSONArgs(raw json.RawMessage) json.RawMessage {
 			return json.RawMessage(`{}`)
 		}
 		var obj map[string]any
-		if json.Unmarshal([]byte(str), &obj) == nil {
+		if json.Unmarshal([]byte(str), &obj) == nil || json.Unmarshal([]byte(repairToolJSON(str)), &obj) == nil {
 			b, _ := json.Marshal(obj)
 			return b
 		}

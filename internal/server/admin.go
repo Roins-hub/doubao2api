@@ -40,11 +40,13 @@ func (s *Server) adminListAccounts(w http.ResponseWriter, r *http.Request) {
 			"disabled":     st.Disabled,
 			"fails":        st.Fails,
 			"in_flight":    st.InFlight,
+			"priority":     st.Priority,
 			"reason":       st.Reason,
 		}
 		if a, ok := s.accs[st.Name]; ok {
 			item["device_id"] = a.DeviceID
 			item["note"] = a.Note
+			item["proxy"] = maskProxy(a.Proxy)
 		}
 		out = append(out, item)
 	}
@@ -86,8 +88,9 @@ func (s *Server) adminReload(w http.ResponseWriter, r *http.Request) {
 		seen[a.Name] = true
 		if prev, exists := s.accs[a.Name]; exists {
 			cookieChanged := prev.Cookie != a.Cookie
-			if cookieChanged || prev.DeviceID != a.DeviceID || prev.WebID != a.WebID || prev.Note != a.Note {
+			if cookieChanged || prev.DeviceID != a.DeviceID || prev.WebID != a.WebID || prev.Note != a.Note || prev.LocalAppID != a.LocalAppID || prev.Proxy != a.Proxy || prev.Priority != a.Priority {
 				s.accs[a.Name] = a
+				s.pool.SetPriority(a.Name, a.Priority)
 				updated = append(updated, a.Name)
 				if cookieChanged {
 					s.pool.Enable(a.Name)
@@ -97,7 +100,7 @@ func (s *Server) adminReload(w http.ResponseWriter, r *http.Request) {
 		}
 		s.accs[a.Name] = a
 		s.fromFile[a.Name] = true
-		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name})
+		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name, Priority: a.Priority})
 		added = append(added, a.Name)
 	}
 	for name := range s.fromFile {
@@ -141,7 +144,7 @@ func (s *Server) adminSetCookie(w http.ResponseWriter, r *http.Request) {
 	} else {
 		a = config.Account{Name: body.Name, Cookie: body.Cookie, LocalAppID: "582478"}
 		s.accs[body.Name] = a
-		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name})
+		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name, Priority: a.Priority})
 	}
 	s.mu.Unlock()
 	s.pool.Enable(body.Name)
@@ -205,11 +208,38 @@ func (s *Server) loadAccountsFile() {
 		}
 		s.accs[a.Name] = a
 		s.fromFile[a.Name] = true
-		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name})
+		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name, Priority: a.Priority})
 		n++
 	}
 	s.mu.Unlock()
 	if n > 0 {
 		logf("startup_accounts loaded=%d total=%d", n, s.pool.Len())
 	}
+}
+
+
+// adminReloadModels 从 config.json 热重载模型清单、别名与上下文/思考强度参数。
+func (s *Server) adminReloadModels(w http.ResponseWriter, r *http.Request) {
+	cfgPath := strings.TrimSpace(os.Getenv("DOUBAO2API_CONFIG"))
+	if cfgPath == "" {
+		cfgPath = "/data/config.json"
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "重新加载配置失败: "+err.Error(), "config_reload_error", "invalid_request_error")
+		return
+	}
+	s.mu.Lock()
+	s.cfg.Models = loaded.Models
+	s.cfg.ModelAliases = loaded.ModelAliases
+	s.cfg.ModelParams = loaded.ModelParams
+	if loaded.DefaultModel != "" {
+		s.cfg.DefaultModel = loaded.DefaultModel
+	}
+	s.mu.Unlock()
+	logf("admin reload-models ok: models=%d aliases=%d", len(loaded.Models), len(loaded.ModelAliases))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"total": len(loaded.Models),
+	})
 }

@@ -32,6 +32,14 @@ var (
 // 接口：POST /alice/ug/campaign/landing/checkin
 // 报文：{"scene": "<scene>", "biz_params": {}}   ← biz_params 必须是对象，传字符串会 400
 func (s *Server) doCheckin(name, cookie, dev string) checkinResult {
+	if acct, ok := s.account(name); ok && acct.LocalAppID == "497858" {
+		return checkinResult{
+			Name:    name,
+			Status:  "no_campaign",
+			Message: "网页版 Cookie（aid=497858）不支持接口自动签到（防触发 710010702 吞额度），请在豆包电脑版手动签到；对话与看图完全正常",
+			TS:      time.Now().Unix(),
+		}
+	}
 	res := checkinResult{Name: name, TS: time.Now().Unix()}
 	if cookie == "" {
 		res.Status, res.Message = "error", "无 Cookie"
@@ -68,8 +76,12 @@ func (s *Server) doCheckin(name, cookie, dev string) checkinResult {
 	req.Header.Set("Referer", "https://www.doubao.com/")
 	req.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
 	req.Header.Set("Cookie", cookie)
+	if csrf := extractCookieValue(cookie, "passport_csrf_token"); csrf != "" {
+		req.Header.Set("X-Tt-Passport-Csrf-Token", csrf)
+	}
 
-	resp, err := s.http.Do(req)
+	acctObj, _ := s.account(name)
+	resp, err := s.httpClientFor(acctObj).Do(req)
 	if err != nil {
 		res.Status, res.Message = "error", err.Error()
 		return res

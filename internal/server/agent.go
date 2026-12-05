@@ -123,7 +123,7 @@ func (s *Server) agentPost(ctx context.Context, acct config.Account, path string
 	req.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
 	req.Header.Set("Referer", "https://www.doubao.com/")
 	req.Header.Set("Cookie", acct.Cookie)
-	resp, err := s.http.Do(req)
+	resp, err := s.httpClientFor(acct).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -617,7 +617,9 @@ finish:
 			fl.Flush()
 		}
 		logf("agent_tool_call name=%s id=%s conv=%s", pc.Name, pc.ToolCallID, convKey)
-		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+		latMs := int(time.Since(opt.started) / time.Millisecond)
+		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, latMs)
+		s.recordRequestLog(RequestLog{Model: model, Account: acct.Name, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 		return http.StatusOK, false, ""
 	}
 
@@ -639,7 +641,9 @@ finish:
 		fl.Flush()
 	}
 	logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct.Name, model, time.Since(opt.started).Round(time.Millisecond), chars)
-	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+	latMs := int(time.Since(opt.started) / time.Millisecond)
+	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, latMs)
+	s.recordRequestLog(RequestLog{Model: model, Account: acct.Name, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 	return http.StatusOK, false, ""
 }
 

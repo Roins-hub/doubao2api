@@ -534,6 +534,105 @@ pre{
   .msg-row,.msg-row.bot{max-width:96%}
   .chat-panel{height:calc(100vh - 116px)}
 }
+
+/* atm-custom-select */
+button.atm-select-btn,
+button.atm-select-btn:active:not(:disabled),
+button.atm-select-btn:focus{
+  width:100%;min-height:40px;padding:7px 12px;border-radius:10px;
+  border:1px solid var(--border-strong);
+  background:var(--surface);
+  color:var(--fg);
+  box-shadow:none;transform:none;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  cursor:pointer;text-align:left;font:13.5px/1.4 var(--font);font-weight:400;
+  transition:border-color .15s ease,background .15s ease;
+}
+button.atm-select-btn:hover:not(:disabled){
+  background:var(--surface-hover);
+  border-color:var(--border-strong);
+  color:var(--fg);
+}
+button.atm-select-btn.open,
+button.atm-select-btn.open:hover:not(:disabled),
+button.atm-select-btn:focus-visible{
+  outline:none;
+  background:var(--surface);
+  border-color:var(--fg-3);
+  box-shadow:var(--shadow-sm);
+}
+.atm-select-val{display:flex;align-items:center;gap:8px;min-width:0;flex:1;overflow:hidden}
+.atm-select-name{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg)}
+.atm-select-id{
+  font:11.5px/1.3 var(--mono);color:var(--fg-3);background:var(--surface-2);
+  border:1px solid var(--border);border-radius:6px;padding:1px 6px;
+  white-space:nowrap;flex-shrink:0;
+}
+.atm-select-caret{
+  width:16px;height:16px;flex-shrink:0;color:var(--fg-3);
+  transition:transform .16s ease,color .15s ease;
+}
+button.atm-select-btn.open .atm-select-caret{transform:rotate(180deg);color:var(--fg)}
+.atm-menu{
+  position:fixed;z-index:10020;display:none;flex-direction:column;
+  background:var(--surface);color:var(--fg);
+  border:1px solid var(--border-strong);border-radius:12px;
+  box-shadow:var(--shadow-lg);overflow:hidden;
+  animation:atmFadeIn .12s ease-out;
+}
+.atm-menu.open{display:flex}
+@keyframes atmFadeIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}
+.atm-menu-search-wrap{
+  padding:8px;border-bottom:1px solid var(--border);background:var(--surface-2);
+}
+.atm-menu-search{
+  width:100%;height:32px;padding:0 10px;border-radius:8px;
+  border:1px solid var(--border-strong);background:var(--surface);color:var(--fg);
+  font:12.5px/1.4 var(--font);
+}
+.atm-menu-search:focus{outline:none;border-color:var(--fg-3);box-shadow:none}
+.atm-menu-list{
+  max-height:248px;overflow-y:auto;padding:5px;display:flex;flex-direction:column;gap:2px;
+}
+.atm-menu-list::-webkit-scrollbar{width:6px}
+.atm-menu-list::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:99px}
+.atm-menu-list::-webkit-scrollbar-track{background:transparent}
+button.atm-opt,
+button.atm-opt:active:not(:disabled),
+button.atm-opt:focus{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:8px 10px;border-radius:8px;cursor:pointer;border:none;
+  background:transparent;box-shadow:none;transform:none;
+  width:100%;text-align:left;color:var(--fg);font:13px/1.35 var(--font);font-weight:400;
+  transition:background .12s ease,color .12s ease;
+}
+button.atm-opt:hover:not(:disabled),
+button.atm-opt.active{
+  background:var(--surface-hover);
+  color:var(--fg);
+}
+button.atm-opt.selected,
+button.atm-opt.selected:hover:not(:disabled){
+  background:var(--surface-2);
+  color:var(--fg);
+}
+.atm-opt-left{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.atm-opt-name{font-weight:500;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button.atm-opt.selected .atm-opt-name{color:var(--fg);font-weight:600}
+.atm-opt-id{font:11.5px/1.3 var(--mono);color:var(--fg-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.atm-opt-right{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.atm-opt-ratio{
+  font:11px/1.2 var(--mono);color:var(--fg-3);background:var(--surface-2);
+  border:1px solid var(--border);border-radius:99px;padding:1px 6px;
+}
+.atm-opt-check{width:15px;height:15px;color:var(--accent);opacity:0;flex-shrink:0}
+button.atm-opt.selected .atm-opt-check{opacity:1}
+.atm-menu-empty{padding:18px 12px;text-align:center;color:var(--fg-3);font-size:12.5px}
+
+
+@keyframes atmSpin{to{transform:rotate(360deg)}}
+.atm-spin{display:inline-block;vertical-align:-2.5px;animation:atmSpin .9s linear infinite;flex-shrink:0}
+.atm-ico{display:inline-block;vertical-align:-2.5px;flex-shrink:0}
 </style>
 </head>
 <body>
@@ -730,11 +829,66 @@ pre{
         <div class="panel">
           <div class="panel-h">
             <div class="panel-hl">
-              <h3>添加 / 更新账号</h3>
-              <span class="tag">Cookie 导入</span>
+              <h3>家宽代理（全局默认）</h3>
+              <span class="tag" id="g-proxy-badge">加载中…</span>
             </div>
             <div class="panel-hr">
-              <span class="tag">保存后自动热加载到网关</span>
+              <span class="mono" style="font-size:12px;color:var(--fg-3)">扫码登录、模型同步及未单独配代理的账号默认走此出口</span>
+            </div>
+          </div>
+          <div class="panel-b">
+            <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+              <input id="g-proxy" style="flex:1;min-width:280px" placeholder="支持 http:// / https:// / socks5://，如 socks5://user:pass@1.2.3.4:1080（留空表示服务器直连）">
+              <button class="ghost" id="btn-test-proxy" onclick="testGlobalProxy()">测试出口 IP</button>
+              <button id="btn-save-proxy" onclick="saveGlobalProxy()">保存并热生效</button>
+            </div>
+            <div id="g-proxy-res" class="mono" style="margin-top:8px;font-size:12px;color:var(--fg-3);display:none"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-h">
+            <div class="panel-hl">
+              <h3>添加 / 更新账号</h3>
+              <div class="row" style="gap:6px">
+                <button id="tab-acc-qr" class="sm" onclick="switchAccMode('qr')">扫码授权登录</button>
+                <button id="tab-acc-cookie" class="ghost sm" onclick="switchAccMode('cookie')">Cookie 导入</button>
+              </div>
+            </div>
+            <div class="panel-hr">
+              <span class="tag">登录后自动热加载到网关</span>
+            </div>
+          </div>
+
+          <div class="panel-b" id="acc-mode-qr" style="display:none">
+            <div class="form-grid" style="margin-bottom:14px">
+              <label class="field">
+                <span>账号名称（可选）</span>
+                <input id="qr-name" placeholder="留空自动按豆包 UID 命名，同名将覆盖更新">
+              </label>
+              <label class="field">
+                <span>备注 / 独立代理（可选）</span>
+                <div class="row" style="gap:8px;flex-wrap:nowrap">
+                  <input id="qr-note" placeholder="备注（留空自动填昵称）">
+                  <input id="qr-proxy" placeholder="独立代理（留空走全局）">
+                </div>
+              </label>
+              <div class="field" style="justify-content:flex-end">
+                <span>操作</span>
+                <div class="row" style="gap:8px">
+                  <button id="btn-qr-start" onclick="startQrLogin()">获取豆包登录二维码</button>
+                  <button id="btn-qr-cancel" class="ghost" style="display:none" onclick="cancelQrLogin()">取消</button>
+                </div>
+              </div>
+            </div>
+            <div id="qr-box" style="display:none;align-items:center;gap:20px;padding:14px 16px;border:1px solid var(--border);border-radius:12px;background:var(--bg-soft, rgba(127,127,127,0.04))">
+              <div style="background:#fff;padding:10px;border-radius:10px;border:1px solid #e5e7eb;flex-shrink:0">
+                <img id="qr-img" src="" alt="豆包扫码登录二维码" style="width:180px;height:180px;display:block">
+              </div>
+              <div style="display:flex;flex-direction:column;gap:8px">
+                <div id="qr-status" style="font-size:15px;font-weight:600">请使用手机「豆包 App」扫一扫登录</div>
+                <div id="qr-sub" class="mono" style="font-size:12px;opacity:.8">扫码并在手机端点击「确认登录」后，将自动获取 Cookie 与设备上下文并同步到号池。</div>
+              </div>
             </div>
           </div>
 
@@ -754,6 +908,16 @@ pre{
                   <input id="f-web" placeholder="web_id">
                   <input id="f-note" placeholder="备注说明">
                 </div>
+              </label>
+            </div>
+            <div class="form-grid" style="margin-bottom:12px">
+              <label class="field" style="grid-column:span 2">
+                <span>独立家宽代理（可选，留空走上方全局代理）</span>
+                <input id="f-proxy" placeholder="例如：socks5://user:pass@1.2.3.4:1080 或 http://user:pass@1.2.3.4:8080">
+              </label>
+              <label class="field">
+                <span>调度优先级（数字越小越优先，默认 10）</span>
+                <input id="f-priority" type="number" min="1" max="999" value="10" placeholder="1~999，默认 10">
               </label>
             </div>
             <label class="field" style="margin-bottom:12px">
@@ -894,12 +1058,18 @@ pre{
             <div class="panel-hl">
               <h3>可用模型清单</h3>
               <span class="tag" id="models-count">0 个模型</span>
+              <div class="seg" id="model-filter-seg">
+                <button class="on" data-mf="all" onclick="setModelFilter('all')">全部</button>
+                <button data-mf="on" onclick="setModelFilter('on')">已启用</button>
+                <button data-mf="off" onclick="setModelFilter('off')">已隐藏</button>
+              </div>
             </div>
             <div class="panel-hr">
               <div class="search-box">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
                 <input id="model-search" placeholder="筛选模型名 / key…" oninput="renderModelsAdmin()">
               </div>
+              <button class="sm" id="btn-sync-models" onclick="syncUpstreamModels()">同步上游支持的模型</button>
               <button class="soft sm" id="btn-test-all" onclick="testAllModels()">全部连通性测试</button>
               <button class="ghost sm" onclick="loadModelsAdmin()">刷新</button>
             </div>
@@ -937,7 +1107,7 @@ pre{
             <div class="panel-hr">
               <div class="search-box">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                <input id="log-search" placeholder="筛选模型 / 会话 / 错误…" oninput="renderLogs()">
+                <input id="log-search" placeholder="筛选账号 / 模型 / 会话 / 错误…" oninput="renderLogs()">
               </div>
               <select id="log-limit" style="width:92px;padding:6px 8px;font-size:12.5px" onchange="loadLogs()">
                 <option value="50" selected>最近 50</option>
@@ -1065,7 +1235,7 @@ const VIEWS = {
   pool:     { title: '号池与签到', sub: '实时监控账号冷却/健康状态，管理每日自动签到' },
   keys:     { title: '密钥与用量', sub: '签发下游 OpenAI 兼容 API Key 并按密钥统计消耗' },
   models:   { title: '模型清单', sub: '查看豆包工作模式映射参数并一键测试各模型连通性' },
-  logs:     { title: '请求日志', sub: '排查测试台调用记录、响应耗时与上游报错信息' },
+  logs:     { title: '请求日志', sub: '查看全网关与测试台调用记录、调度命中的账号、响应耗时与上游报错信息' },
   test:     { title: '对话测试台', sub: '直连网关进行流式对话，支持思考过程与 Markdown 渲染' },
   settings: { title: '设置与接入', sub: '查看面板运行参数与 OpenAI 兼容客户端接入示例' }
 };
@@ -1091,6 +1261,30 @@ function esc(v) {
   }[c]));
 }
 
+function fmtLatencyParts(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return { val: '—', unit: '' };
+  if (n < 1000) return { val: fmtNum(Math.round(n)), unit: 'ms' };
+  if (n < 60000) return { val: (n / 1000).toFixed(2), unit: 's' };
+  const mins = Math.floor(n / 60000);
+  const secs = ((n % 60000) / 1000).toFixed(1).replace(/\.0$/, '');
+  return { val: `${mins}m ${secs}s`, unit: '' };
+}
+function fmtLatency(ms) {
+  const p = fmtLatencyParts(ms);
+  return p.unit ? `${p.val} ${p.unit}` : p.val;
+}
+function fmtCooldown(sec) {
+  let rem = Math.max(0, Math.ceil(Number(sec) || 0));
+  const d = Math.floor(rem / 86400); rem %= 86400;
+  const h = Math.floor(rem / 3600); rem %= 3600;
+  const m = Math.floor(rem / 60);
+  const s = rem % 60;
+  if (d > 0) return `${d}天 ${h}时 ${m}分 ${s}秒`;
+  if (h > 0) return `${h}时 ${m}分 ${s}秒`;
+  if (m > 0) return `${m}分 ${s}秒`;
+  return `${s}秒`;
+}
 function fmtNum(n) {
   if (n === null || n === undefined || Number.isNaN(Number(n))) return '-';
   return Number(n).toLocaleString('zh-CN');
@@ -1267,7 +1461,7 @@ async function loadOverview() {
   const reqCount = Math.max(Number(d.requests_today ?? 0), Number(d.usage_today_requests ?? 0));
   $('#c-req').textContent = fmtNum(reqCount);
   $('#c-req-sub').textContent = `近 7 天累计 ${fmtNum(d.usage_tokens_7d ?? 0)} token`;
-  $('#c-lat').innerHTML = fmtNum(d.avg_latency_ms ?? 0) + '<small>ms</small>';
+  { const _lp = fmtLatencyParts(d.avg_latency_ms ?? 0); $('#c-lat').innerHTML = _lp.val + (_lp.unit ? `<small>${_lp.unit}</small>` : ''); $('#c-lat').title = fmtNum(d.avg_latency_ms ?? 0) + ' ms'; }
 
   const accs = g.accounts || [];
   $('#ov-count').textContent = `${accs.length} 个账号`;
@@ -1301,12 +1495,411 @@ function cleanCookie(raw) {
   return raw.replace(/^\s*cookie\s*:\s*/i, '').replace(/[\r\n]+/g, ' ').trim();
 }
 
+
+function maskProxyStr(s) {
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    return u.protocol + '//' + (u.username ? '***@' : '') + u.host;
+  } catch { return s; }
+}
+
+
+async function loadAccTestModels() {
+  const sel = $('#acc-test-model');
+  if (!sel) return;
+  const prev = sel.value;
+  const r = await api('/api/models/admin');
+  const list = r?.models || [];
+  if (!list.length) return;
+  sel.innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(m.display || m.id)} (${esc(m.id)})</option>`).join('');
+  if (prev && list.some(m => m.id === prev)) {
+    sel.value = prev;
+  } else {
+    const def = list.find(m => m.default) || list[0];
+    if (def) sel.value = def.id;
+  }
+}
+
+
+let _atmAccountName = '';
+let _atmRunning = false;
+
+function _fmtLocalTime(d) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${pad(d.getMonth()+1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+let _atmModelsList = [];
+let _atmMenuOpen = false;
+let _atmBoundOnce = false;
+
+function _syncAtmTrigger() {
+  const val = ($('#atm-model')?.value || '').trim();
+  const item = _atmModelsList.find(m => m.id === val);
+  const nameEl = $('#atm-model-btn-name');
+  const idEl = $('#atm-model-btn-id');
+  if (nameEl) nameEl.textContent = item ? (item.display || item.id) : (val || '请选择模型');
+  if (idEl) {
+    if (val && item && item.display && item.display !== item.id) {
+      idEl.textContent = val;
+      idEl.style.display = '';
+    } else if (val && !item) {
+      idEl.textContent = val;
+      idEl.style.display = '';
+    } else {
+      idEl.style.display = 'none';
+    }
+  }
+  const tag = $('#atm-model-tag');
+  if (tag) tag.textContent = '测试模型：' + (val || '—');
+}
+
+function _renderAtmMenuOptions(filterText = '') {
+  const listEl = $('#atm-model-list');
+  if (!listEl) return;
+  const kw = filterText.trim().toLowerCase();
+  const cur = ($('#atm-model')?.value || '').trim();
+  const items = _atmModelsList.filter(m =>
+    !kw || (m.id || '').toLowerCase().includes(kw) || (m.display || '').toLowerCase().includes(kw)
+  );
+  if (!items.length) {
+    listEl.innerHTML = '<div class="atm-menu-empty">未找到匹配的模型</div>';
+    return;
+  }
+  listEl.innerHTML = items.map(m => {
+    const sel = m.id === cur;
+    const ratioHtml = m.ratio ? `<span class="atm-opt-ratio">${esc(String(m.ratio))}</span>` : '';
+    return `<button type="button" class="atm-opt${sel ? ' selected' : ''}" role="option" aria-selected="${sel ? 'true' : 'false'}" data-mid="${esc(m.id)}">
+      <span class="atm-opt-left">
+        <span class="atm-opt-name">${esc(m.display || m.id)}</span>
+        <span class="atm-opt-id">${esc(m.id)}</span>
+      </span>
+      <span class="atm-opt-right">
+        ${ratioHtml}
+        <svg class="atm-opt-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>
+      </span>
+    </button>`;
+  }).join('');
+}
+
+function _positionAtmMenu() {
+  const btn = $('#atm-model-btn');
+  const menu = $('#atm-model-menu');
+  if (!btn || !menu || !_atmMenuOpen) return;
+  const rect = btn.getBoundingClientRect();
+  const gap = 6;
+  const estH = Math.min(308, Math.max(140, _atmModelsList.length * 46 + 56));
+  const spaceBelow = window.innerHeight - rect.bottom - gap - 12;
+  const spaceAbove = rect.top - gap - 12;
+  const openUp = spaceBelow < 200 && spaceAbove > spaceBelow;
+  menu.style.width = rect.width + 'px';
+  menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - rect.width - 8)) + 'px';
+  const listEl = $('#atm-model-list');
+  if (openUp) {
+    const maxList = Math.max(120, Math.min(248, spaceAbove - 54));
+    if (listEl) listEl.style.maxHeight = maxList + 'px';
+    menu.style.top = 'auto';
+    menu.style.bottom = (window.innerHeight - rect.top + gap) + 'px';
+  } else {
+    const maxList = Math.max(120, Math.min(248, spaceBelow - 54));
+    if (listEl) listEl.style.maxHeight = maxList + 'px';
+    menu.style.bottom = 'auto';
+    menu.style.top = (rect.bottom + gap) + 'px';
+  }
+}
+
+function _closeAtmMenu() {
+  if (!_atmMenuOpen) return;
+  _atmMenuOpen = false;
+  $('#atm-model-menu')?.classList.remove('open');
+  const btn = $('#atm-model-btn');
+  if (btn) {
+    btn.classList.remove('open');
+    btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function _openAtmMenu() {
+  const btn = $('#atm-model-btn');
+  const menu = $('#atm-model-menu');
+  if (!btn || !menu) return;
+  _atmMenuOpen = true;
+  const search = $('#atm-model-search');
+  if (search) search.value = '';
+  _renderAtmMenuOptions('');
+  menu.classList.add('open');
+  btn.classList.add('open');
+  btn.setAttribute('aria-expanded', 'true');
+  _positionAtmMenu();
+  requestAnimationFrame(() => {
+    const selEl = menu.querySelector('.atm-opt.selected');
+    if (selEl) selEl.scrollIntoView({ block: 'nearest' });
+    search?.focus();
+  });
+}
+
+function _selectAtmModel(id) {
+  const hidden = $('#atm-model');
+  if (hidden) hidden.value = id;
+  _syncAtmTrigger();
+  _closeAtmMenu();
+}
+
+function _bindAtmMenuEvents() {
+  if (_atmBoundOnce) return;
+  _atmBoundOnce = true;
+  const btn = $('#atm-model-btn');
+  const menu = $('#atm-model-menu');
+  const listEl = $('#atm-model-list');
+  const search = $('#atm-model-search');
+
+  btn?.addEventListener('click', e => {
+    e.stopPropagation();
+    if (_atmMenuOpen) _closeAtmMenu();
+    else _openAtmMenu();
+  });
+
+  listEl?.addEventListener('click', e => {
+    const opt = e.target.closest('.atm-opt[data-mid]');
+    if (!opt) return;
+    _selectAtmModel(opt.dataset.mid);
+  });
+
+  search?.addEventListener('input', () => {
+    _renderAtmMenuOptions(search.value);
+  });
+
+  search?.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      _closeAtmMenu();
+      btn?.focus();
+    } else if (e.key === 'Enter') {
+      const first = listEl?.querySelector('.atm-opt[data-mid]');
+      if (first) {
+        e.preventDefault();
+        _selectAtmModel(first.dataset.mid);
+      }
+    }
+  });
+
+  document.addEventListener('click', e => {
+    if (!_atmMenuOpen) return;
+    if (menu?.contains(e.target) || btn?.contains(e.target)) return;
+    _closeAtmMenu();
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (_atmMenuOpen) {
+        _closeAtmMenu();
+      } else if ($('#acc-test-modal')?.style.display === 'flex') {
+        closeAccTestModal();
+      }
+    }
+  });
+
+  window.addEventListener('resize', _positionAtmMenu);
+  $('#atm-body')?.addEventListener('scroll', _positionAtmMenu, { passive: true });
+}
+
+async function _populateAtmModels() {
+  _bindAtmMenuEvents();
+  const hidden = $('#atm-model');
+  if (!hidden) return;
+  const prev = hidden.value;
+  const r = await api('/api/models/admin');
+  const list = (r?.models || r?.items || r?.data || []).filter(m => m.enabled !== false);
+  if (!list.length) return;
+  _atmModelsList = list;
+  if (prev && list.some(m => m.id === prev)) {
+    hidden.value = prev;
+  } else {
+    const defId = r?.default_model || (list.find(m => m.default)?.id) || list[0].id;
+    hidden.value = defId;
+  }
+  _syncAtmTrigger();
+  if (_atmMenuOpen) _renderAtmMenuOptions($('#atm-model-search')?.value || '');
+}
+
+let _atmTimer = null;
+const _atmSpinSvg = (sz = 14) => `<svg class="atm-spin" width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
+const _atmRetrySvg = (sz = 14) => `<svg class="atm-ico" width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
+const _atmPlaySvg = (sz = 14) => `<svg class="atm-ico" width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>`;
+
+function _stopAtmTimer() {
+  if (_atmTimer) {
+    clearInterval(_atmTimer);
+    _atmTimer = null;
+  }
+}
+
+async function openAccTestModal(name) {
+  _closeAtmMenu();
+  _stopAtmTimer();
+  _atmAccountName = name;
+  const acc = cachedAccounts.find(x => x.name === name) || { name, priority: 10, enabled: 1, note: '', proxy: '' };
+  $('#atm-name').textContent = acc.name;
+  $('#atm-prio').textContent = '优先级 ' + (acc.priority ?? 10);
+  $('#atm-note').textContent = (acc.note || '未设置备注') + (acc.device_id ? (' · device_id: ' + acc.device_id) : '');
+  $('#atm-state').className = acc.enabled ? 'pill ok' : 'pill bad';
+  $('#atm-state').innerHTML = acc.enabled ? '<span class="dot"></span>启用' : '<span class="dot"></span>停用';
+  $('#atm-start').textContent = '—';
+  $('#atm-end').textContent = '—';
+  $('#atm-latency').textContent = '—';
+  $('#atm-route').textContent = acc.proxy ? maskProxyStr(acc.proxy) : '跟随全局 / 直连';
+  $('#atm-run-btn').innerHTML = `${_atmPlaySvg(13)} <span>开始测试</span>`;
+  $('#atm-run-btn').disabled = false;
+  const modal = $('#acc-test-modal');
+  modal.style.display = 'flex';
+  await _populateAtmModels();
+  const selVal = ($('#atm-model')?.value || '').trim();
+  const promptTxt = ($('#atm-prompt').value || '你好').trim() || '你好';
+  $('#atm-console').innerHTML =
+    `<span style="color:#94a3b8">已选择账号：</span><span style="color:#38bdf8">${esc(acc.name)}</span>（<span style="color:#fbbf24">优先级 ${esc(String(acc.priority ?? 10))}</span>）\n` +
+    `<span style="color:#94a3b8">测试模型：</span><span style="color:#38bdf8">${esc(selVal || '—')}</span>\n` +
+    `<span style="color:#94a3b8">提示词：</span>"${esc(promptTxt)}"\n` +
+    `<span style="color:#64748b">点击右下角「开始测试」发起真实对话连通性检测…</span>`;
+}
+
+function closeAccTestModal() {
+  _closeAtmMenu();
+  _stopAtmTimer();
+  $('#acc-test-modal').style.display = 'none';
+}
+
+async function runAccTestModal() {
+  if (_atmRunning || !_atmAccountName) return;
+  _closeAtmMenu();
+  _stopAtmTimer();
+  _atmRunning = true;
+  const name = _atmAccountName;
+  const acc = cachedAccounts.find(x => x.name === name) || { name, priority: 10, proxy: '' };
+  const model = ($('#atm-model')?.value || '').trim();
+  const promptTxt = ($('#atm-prompt')?.value || '你好').trim() || '你好';
+  const btn = $('#atm-run-btn');
+  const cons = $('#atm-console');
+  const tStart = new Date();
+  $('#atm-start').textContent = _fmtLocalTime(tStart);
+  $('#atm-end').textContent = '—';
+  $('#atm-latency').textContent = '0.00 s';
+  _atmTimer = setInterval(() => {
+    const el = $('#atm-latency');
+    if (el) el.textContent = fmtLatency(Date.now() - tStart.getTime());
+  }, 100);
+  $('#atm-model-tag').textContent = '测试模型：' + (model || '默认');
+  btn.disabled = true;
+  btn.innerHTML = `${_atmSpinSvg(14)} <span>测试中…</span>`;
+
+  const headerLines =
+    `<span style="color:#38bdf8">开始测试账号：${esc(name)}</span>\n` +
+    `<span style="color:#94a3b8">当前优先级：优先级 ${esc(String(acc.priority ?? 10))} · 出口：${esc(acc.proxy ? maskProxyStr(acc.proxy) : '跟随全局 / 直连')}</span>\n` +
+    `<span style="color:#38bdf8">使用模型：${esc(model || '默认')}</span>\n` +
+    `<span style="color:#94a3b8">发送测试消息："${esc(promptTxt)}"</span>\n`;
+
+  cons.innerHTML = `<span style="color:#fbbf24;display:inline-flex;align-items:center;gap:6px">${_atmSpinSvg(14)}<span>连接豆包上游中…</span></span>\n` + headerLines + `<span style="color:#94a3b8">测试请求已发出，等待上游响应…</span>`;
+
+  try {
+    const r = await api(`/api/accounts/${encodeURIComponent(name)}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, prompt: promptTxt }),
+    });
+    _stopAtmTimer();
+    const tEnd = new Date();
+    $('#atm-end').textContent = _fmtLocalTime(tEnd);
+    const ms = r?.latency_ms ?? (tEnd - tStart);
+    $('#atm-latency').textContent = fmtLatency(ms); $('#atm-latency').title = `${fmtNum(ms)} ms`;
+    $('#atm-route').textContent = (r?.proxy ? r.proxy : '直连') + (r?.aid ? ` · aid=${r.aid}` : '');
+
+    if (r && r.ok) {
+      cons.innerHTML = headerLines +
+        `<span style="color:#fbbf24">响应：</span>\n` +
+        `<span style="color:#4ade80">${esc(r.reply || '(空)')}</span>\n\n` +
+        `<span style="color:#10b981;font-weight:600">✅ 账号「${esc(name)}」连通性测试通过（${esc(r.model || model)} · ${fmtLatency(ms)}）</span>`;
+      toast(`账号「${name}」测试通过（${fmtLatency(ms)}）`);
+    } else {
+      const err = r?.error?.message || r?.error || r?.detail || '测试失败';
+      cons.innerHTML = headerLines +
+        `<span style="color:#f87171;font-weight:600">❌ 测试失败：${esc(err)}</span>`;
+      toast(`账号「${name}」测试失败：${err}`, 'err');
+    }
+  } finally {
+    _stopAtmTimer();
+    _atmRunning = false;
+    btn.disabled = false;
+    btn.innerHTML = `${_atmRetrySvg(13)} <span>重试</span>`;
+  }
+}
+
+async function loadGlobalProxy() {
+  const r = await api('/api/proxy');
+  if (!r || !r.ok) return;
+  const el = $('#g-proxy');
+  if (el && document.activeElement !== el) el.value = r.proxy || '';
+  const badge = $('#g-proxy-badge');
+  if (badge) {
+    badge.textContent = r.proxy ? ('已启用 · ' + (r.masked || r.proxy)) : '当前直连（未配置代理）';
+  }
+}
+
+async function saveGlobalProxy() {
+  const proxy = ($('#g-proxy')?.value || '').trim();
+  const btn = $('#btn-save-proxy');
+  btn.disabled = true; btn.textContent = '保存中…';
+  try {
+    const r = await api('/api/proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxy }),
+    });
+    if (r && r.ok) {
+      toast(r.proxy ? ('全局家宽代理已生效：' + r.masked) : '已切回服务器直连');
+      loadGlobalProxy();
+  loadAccTestModels();
+    } else {
+      toast('保存代理失败: ' + (r?.error?.message || r?.detail || '未知错误'), 'err');
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = '保存并热生效';
+  }
+}
+
+async function testGlobalProxy() {
+  const proxy = ($('#g-proxy')?.value || '').trim();
+  const btn = $('#btn-test-proxy');
+  const box = $('#g-proxy-res');
+  btn.disabled = true; btn.textContent = '检测中…';
+  if (box) { box.style.display = ''; box.textContent = '正在探测出口 IP 与豆包连通性…'; }
+  try {
+    const r = await api('/api/proxy/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxy }),
+    });
+    if (r && r.ok) {
+      const msg = `✅ ${r.mode}正常 · 出口 IP：${r.ip}${r.location ? '（' + r.location + '）' : ''} · ${r.doubao_msg} · 耗时 ${fmtLatency(r.latency_ms)}`;
+      if (box) box.textContent = msg;
+      toast(msg);
+    } else {
+      const err = r?.error?.message || r?.detail || '代理不可达';
+      if (box) box.textContent = '❌ 测试失败：' + err;
+      toast('代理测试失败: ' + err, 'err');
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = '测试出口 IP';
+  }
+}
+
 async function saveAccount() {
   const name = $('#f-name').value.trim();
   const cookie = cleanCookie($('#f-cookie').value);
   const device_id = $('#f-device').value.trim();
   const web_id = $('#f-web').value.trim();
   const note = $('#f-note').value.trim();
+  const proxy = ($('#f-proxy')?.value || '').trim();
+  const priority = parseInt($('#f-priority')?.value || '10', 10) || 10;
   if (!name || !cookie) {
     toast('请填写账号名称和 Cookie', 'warn');
     return;
@@ -1316,7 +1909,7 @@ async function saveAccount() {
   const r = await api('/api/accounts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, cookie, device_id, web_id, note })
+    body: JSON.stringify({ name, cookie, device_id, web_id, note, proxy, priority })
   });
   btn.disabled = false; btn.textContent = '保存并同步到号池';
   if (r.ok) {
@@ -1329,7 +1922,116 @@ async function saveAccount() {
   }
 }
 
+
+// ---------------- 豆包扫码授权登录 ----------------
+let _dbQrSessionId = null;
+let _dbQrTimer = null;
+
+function switchAccMode(mode) {
+  const isQr = mode === 'qr';
+  $('#acc-mode-qr').style.display = isQr ? '' : 'none';
+  $('#acc-mode-cookie').style.display = isQr ? 'none' : '';
+  $('#tab-acc-qr').className = isQr ? 'sm' : 'ghost sm';
+  $('#tab-acc-cookie').className = isQr ? 'ghost sm' : 'sm';
+  if (!isQr && _dbQrTimer) { clearTimeout(_dbQrTimer); _dbQrTimer = null; }
+}
+
+async function startQrLogin() {
+  if (_dbQrTimer) { clearTimeout(_dbQrTimer); _dbQrTimer = null; }
+  if (_dbQrSessionId) {
+    const oldId = _dbQrSessionId;
+    _dbQrSessionId = null;
+    api('/api/accounts/qr/cancel/' + encodeURIComponent(oldId), { method: 'POST' }).catch(() => {});
+  }
+  const btn = $('#btn-qr-start');
+  btn.disabled = true; btn.textContent = '获取二维码中…';
+  try {
+    const r = await api('/api/accounts/qr/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: ($('#qr-name').value || '').trim(),
+        note: ($('#qr-note').value || '').trim(),
+        proxy: ($('#qr-proxy')?.value || '').trim(),
+      })
+    });
+    if (!r.ok || !r.image) {
+      toast('获取二维码失败: ' + (r.detail || r.error?.message || '未知错误'), 'err');
+      return;
+    }
+    _dbQrSessionId = r.id;
+    $('#qr-img').src = r.image;
+    $('#qr-box').style.display = 'flex';
+    $('#btn-qr-cancel').style.display = '';
+    $('#qr-status').textContent = '请使用手机「豆包 App」或「抖音 App」扫一扫登录';
+    $('#qr-sub').textContent = '二维码有效期约 3 分钟，扫码并在手机点击确认后自动入库并热加载。';
+    _dbQrTimer = setTimeout(pollQrLogin, 2500);
+  } finally {
+    btn.disabled = false; btn.textContent = '刷新二维码';
+  }
+}
+
+async function pollQrLogin() {
+  _dbQrTimer = null;
+  const sid = _dbQrSessionId;
+  if (!sid) return;
+  try {
+    const r = await api('/api/accounts/qr/poll/' + encodeURIComponent(sid));
+    if (_dbQrSessionId !== sid) return;
+    if (!r || !r.ok) {
+      const msg = r?.detail || r?.error?.message || '轮询失败';
+      $('#qr-status').textContent = '❌ ' + msg;
+      toast(msg, 'err');
+      _dbQrSessionId = null;
+      $('#btn-qr-cancel').style.display = 'none';
+      return;
+    }
+    if (r.status === 'waiting') {
+      $('#qr-status').textContent = '等待扫码… 请打开手机「豆包 App」或「抖音 App」扫一扫';
+      _dbQrTimer = setTimeout(pollQrLogin, 2500);
+    } else if (r.status === 'scanned') {
+      $('#qr-status').textContent = '✅ 已扫码，请在手机上点击「确认登录」…';
+      _dbQrTimer = setTimeout(pollQrLogin, 1500);
+    } else if (r.status === 'confirmed') {
+      _dbQrSessionId = null;
+      $('#btn-qr-cancel').style.display = 'none';
+      $('#qr-status').textContent = `🎉 登录成功！已入库账号「${r.account_name}」${r.nickname ? '（' + r.nickname + '）' : ''}`;
+      $('#qr-sub').textContent = `device_id: ${r.device_id || '自动'} · 已自动同步并热加载到网关号池`;
+      toast(`扫码登录成功：${r.account_name}`);
+      $('#qr-name').value = '';
+      $('#qr-note').value = '';
+      loadAccounts();
+      loadOverview();
+    } else if (r.status === 'expired') {
+      _dbQrSessionId = null;
+      $('#btn-qr-cancel').style.display = 'none';
+      $('#qr-status').textContent = '二维码已过期，请点击「刷新二维码」重新获取';
+    } else if (r.status === 'canceled') {
+      _dbQrSessionId = null;
+      $('#btn-qr-cancel').style.display = 'none';
+      $('#qr-status').textContent = '已在手机端取消登录，可重新获取二维码';
+    }
+  } catch (e) {
+    if (_dbQrSessionId === sid) {
+      _dbQrTimer = setTimeout(pollQrLogin, 2500);
+    }
+  }
+}
+
+async function cancelQrLogin() {
+  if (_dbQrTimer) { clearTimeout(_dbQrTimer); _dbQrTimer = null; }
+  if (_dbQrSessionId) {
+    const oldId = _dbQrSessionId;
+    _dbQrSessionId = null;
+    api('/api/accounts/qr/cancel/' + encodeURIComponent(oldId), { method: 'POST' }).catch(() => {});
+  }
+  $('#qr-box').style.display = 'none';
+  $('#btn-qr-cancel').style.display = 'none';
+  $('#btn-qr-start').textContent = '获取豆包登录二维码';
+}
+
 async function loadAccounts() {
+  loadGlobalProxy();
   const d = await api('/api/accounts');
   cachedAccounts = d.accounts || [];
   renderAccounts();
@@ -1344,13 +2046,18 @@ function renderAccounts() {
   const rows = list.map(a => {
     const isGw = a.source === 'gateway';
     return `<tr>
-      <td><strong>${esc(a.name)}</strong> ${isGw ? '<span class="tag">网关直连</span>' : ''}</td>
+      <td style="white-space:nowrap"><strong>${esc(a.name)}</strong> ${isGw ? '<span class="tag">网关直连</span>' : ''}</td>
       <td class="mono">${esc(a.device_id || '—')}</td>
       <td>${esc(a.note || '—')}</td>
-      <td>${a.enabled ? '<span class="pill ok"><span class="dot"></span>启用</span>' : '<span class="pill bad"><span class="dot"></span>停用</span>'}</td>
+      <td class="mono" style="white-space:nowrap"><span class="tag" style="white-space:nowrap;font-weight:600" title="调度优先级：数字越小越优先">优先级 ${esc(String(a.priority ?? 10))}</span></td>
+      <td class="mono" style="font-size:12px;white-space:nowrap">${a.proxy ? `<span class="tag">${esc(maskProxyStr(a.proxy))}</span>` : '<span style="opacity:.6">跟随全局</span>'}</td>
+      <td style="white-space:nowrap">${a.enabled ? '<span class="pill ok"><span class="dot"></span>启用</span>' : '<span class="pill bad"><span class="dot"></span>停用</span>'}</td>
       <td class="mono">${esc(a.created_at || '—')}</td>
       <td>
-        <div class="row" style="gap:6px">
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <button class="sm" data-act="test-acc" data-name="${esc(a.name)}">测试</button>
+          ${isGw ? '' : `<button class="ghost sm" data-act="prio-acc" data-name="${esc(a.name)}">优先级</button>`}
+          ${isGw ? '' : `<button class="ghost sm" data-act="proxy-acc" data-name="${esc(a.name)}">改代理</button>`}
           <button class="ghost sm" data-act="edit-acc" data-name="${esc(a.name)}">更新</button>
           ${isGw ? '' : `<button class="ghost sm" data-act="toggle-acc" data-name="${esc(a.name)}">${a.enabled ? '停用' : '启用'}</button>`}
           <button class="danger sm" data-act="del-acc" data-name="${esc(a.name)}">删除</button>
@@ -1358,10 +2065,11 @@ function renderAccounts() {
       </td>
     </tr>`;
   }).join('');
-  $('#t-accounts').innerHTML = `<thead><tr><th>账号</th><th>device_id</th><th>备注</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="6" class="empty">还没有账号，请在上方导入 Cookie 或扫码添加</td></tr>'}</tbody>`;
+  $('#t-accounts').innerHTML = `<thead><tr><th>账号</th><th>device_id</th><th>备注</th><th>优先级</th><th>代理</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="8" class="empty">还没有账号，请在上方导入 Cookie 或扫码添加</td></tr>'}</tbody>`;
 }
 
+$('#acc-test-modal')?.addEventListener('click', e => { if (e.target.id === 'acc-test-modal') closeAccTestModal(); });
 $('#t-accounts').addEventListener('click', async e => {
   const btn = e.target.closest('button[data-act]');
   if (!btn) return;
@@ -1373,9 +2081,48 @@ $('#t-accounts').addEventListener('click', async e => {
     $('#f-device').value = acc?.device_id || '';
     $('#f-web').value = acc?.web_id || '';
     $('#f-note').value = acc?.note || '';
+    if ($('#f-proxy')) $('#f-proxy').value = acc?.proxy || '';
+    if ($('#f-priority')) $('#f-priority').value = String(acc?.priority ?? 10);
     $('#f-cookie').focus();
     window.scrollTo({ top: 0, behavior: 'smooth' });
     toast(`已填充「${name}」，粘贴新 Cookie 保存即可热更新`);
+  } else if (act === 'test-acc') {
+    openAccTestModal(name);
+  } else if (act === 'prio-acc') {
+    const acc = cachedAccounts.find(x => x.name === name);
+    const val = prompt(`设置账号「${name}」调度优先级（1~999，数字越小越优先，例如 1 优先于 10）：`, String(acc?.priority ?? 10));
+    if (val === null) return;
+    const num = parseInt(val.trim(), 10);
+    if (!Number.isFinite(num) || num < 1 || num > 999) {
+      toast('请输入 1~999 之间的整数', 'warn');
+      return;
+    }
+    const r = await api(`/api/accounts/${encodeURIComponent(name)}/priority`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ priority: num }),
+    });
+    if (r && r.ok) {
+      toast(`账号「${name}」优先级已更新为 P${r.priority}（数字越小越优先）`);
+      loadAccounts();
+    } else {
+      toast('修改优先级失败: ' + (r?.error?.message || r?.detail || '未知错误'), 'err');
+    }
+  } else if (act === 'proxy-acc') {
+    const acc = cachedAccounts.find(x => x.name === name);
+    const val = prompt(`为账号「${name}」设置独立家宽代理（支持 http:// / https:// / socks5://，留空则跟随全局代理）：`, acc?.proxy || '');
+    if (val === null) return;
+    const r = await api(`/api/accounts/${encodeURIComponent(name)}/proxy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxy: val.trim() }),
+    });
+    if (r.ok) {
+      toast(r.proxy ? `已为「${name}」绑定独立代理 ${r.masked}` : `账号「${name}」已改为跟随全局代理`);
+      loadAccounts();
+    } else {
+      toast('修改代理失败: ' + (r.error?.message || r.detail || '未知错误'), 'err');
+    }
   } else if (act === 'toggle-acc') {
     const r = await api(`/api/accounts/${encodeURIComponent(name)}/toggle`, { method: 'POST' });
     if (r.ok) { toast(r.enabled ? `已启用「${name}」` : `已停用「${name}」`); loadAccounts(); }
@@ -1463,10 +2210,11 @@ async function loadPool() {
     const coolSec = a.cool_left_ms ? Math.ceil(a.cool_left_ms / 1000) : 0;
     const statusPill = a.disabled
       ? '<span class="pill bad"><span class="dot"></span>停用</span>'
-      : (a.cooling ? `<span class="pill warn"><span class="dot"></span>冷却 ${coolSec}s</span>` : '<span class="pill ok"><span class="dot"></span>可用</span>');
+      : (a.cooling ? `<span class="pill warn" style="white-space:nowrap" title="剩余 ${fmtNum(coolSec)} 秒"><span class="dot"></span>冷却 ${fmtCooldown(coolSec)}</span>` : '<span class="pill ok"><span class="dot"></span>可用</span>');
     return `<tr>
-      <td><strong>${esc(a.name)}</strong>${a.note ? `<div style="font-size:11.5px;color:var(--fg-3)">${esc(a.note)}</div>` : ''}</td>
-      <td>${statusPill}</td>
+      <td style="white-space:nowrap"><strong>${esc(a.name)}</strong>${a.note ? `<div style="font-size:11.5px;color:var(--fg-3)">${esc(a.note)}</div>` : ''}</td>
+      <td class="mono" style="white-space:nowrap"><span class="tag" style="white-space:nowrap;font-weight:600">优先级 ${esc(String(a.priority ?? 10))}</span></td>
+      <td style="white-space:nowrap">${statusPill}</td>
       <td>${fmtNum(a.in_flight || 0)}</td>
       <td>${fmtNum(a.fails || 0)}</td>
       <td class="mono">${esc(a.device_id || '—')}</td>
@@ -1479,8 +2227,8 @@ async function loadPool() {
       </td>
     </tr>`;
   }).join('');
-  $('#t-pool').innerHTML = `<thead><tr><th>账号</th><th>状态</th><th>在途</th><th>失败次数</th><th>device_id</th><th>原因</th><th>操作</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="7" class="empty">号池为空，请先导入账号</td></tr>'}</tbody>`;
+  $('#t-pool').innerHTML = `<thead><tr><th>账号</th><th>优先级</th><th>状态</th><th>在途</th><th>失败次数</th><th>device_id</th><th>原因</th><th>操作</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="8" class="empty">号池为空，请先导入账号</td></tr>'}</tbody>`;
 }
 
 $('#t-pool').addEventListener('click', async e => {
@@ -1513,7 +2261,7 @@ async function loadCheckin() {
     <td class="mono">${r.ts ? esc(fmtTime(r.ts)) : '—'}</td>
   </tr>`).join('');
   $('#t-checkin').innerHTML = `<thead><tr><th>账号</th><th>状态</th><th>连续天数</th><th>奖励</th><th>说明</th><th>签到时间</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="6" class="empty">暂无签到记录，可点击上方「全部立即签到」手动触发</td></tr>'}</tbody>`;
+    <tbody>${rows || '<tr><td colspan="8" class="empty">暂无签到记录，可点击上方「全部立即签到」手动触发</td></tr>'}</tbody>`;
   $('#ck-info').textContent = d.enabled ? `自动签到：每天 ${String(d.hour ?? 9).padStart(2, '0')}:00` : '自动签到：已关闭';
   $('#ck-server-time').textContent = d.server_time ? `网关时间 ${d.server_time}` : '';
 }
@@ -1627,10 +2375,45 @@ async function loadUsage() {
     </tr>`;
   }).join('');
   $('#t-usage').innerHTML = `<thead><tr><th>密钥</th><th>总请求</th><th>总 Token（近 ${usageDays} 天）</th><th>今日请求</th><th>今日 Token</th><th>最近活跃</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="6" class="empty">暂无用量记录（发起一次对话请求后将自动统计）</td></tr>'}</tbody>`;
+    <tbody>${rows || '<tr><td colspan="8" class="empty">暂无用量记录（发起一次对话请求后将自动统计）</td></tr>'}</tbody>`;
 }
 
 /* ---------- 5. 模型清单 ---------- */
+function renderEfforts(levels, defEffort) {
+  if (!Array.isArray(levels) || !levels.length) return '<span style="color:var(--fg-3);font-size:12px">—</span>';
+  return '<div class="row" style="gap:4px;flex-wrap:wrap">' + levels.map(lv => {
+    const isDef = defEffort && lv === defEffort;
+    return isDef
+      ? `<span class="pill blue" style="padding:1px 6px;font-size:11px" title="默认思考强度">${esc(lv)}·默认</span>`
+      : `<span class="tag" style="padding:1px 6px;font-size:11px">${esc(lv)}</span>`;
+  }).join('') + '</div>';
+}
+
+async function syncUpstreamModels() {
+  const btn = $('#btn-sync-models');
+  btn.disabled = true; btn.textContent = '同步中…';
+  try {
+    const r = await api('/api/models/sync', { method: 'POST' });
+    if (r && r.ok) {
+      const addTip = (r.added && r.added.length) ? `，新增 ${r.added.length} 个：${r.added.join(', ')}` : '，已是最新';
+      toast(`已同步豆包上游 ${r.total} 个模型${addTip}`);
+      await loadModelsAdmin();
+      loadModels();
+    } else {
+      toast('同步失败: ' + (r?.detail || r?.error?.message || '未知错误'), 'err');
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = '同步上游支持的模型';
+  }
+}
+
+let modelFilter = 'all';
+function setModelFilter(f) {
+  modelFilter = f;
+  $$('#model-filter-seg button').forEach(b => b.classList.toggle('on', b.dataset.mf === f));
+  renderModelsAdmin();
+}
+
 async function loadModelsAdmin() {
   const d = await api('/api/models/admin');
   cachedModels = d.models || [];
@@ -1639,21 +2422,35 @@ async function loadModelsAdmin() {
 
 function renderModelsAdmin() {
   const kw = ($('#model-search').value || '').trim().toLowerCase();
-  const list = cachedModels.filter(m =>
-    !kw || (m.id || '').toLowerCase().includes(kw) || (m.display || '').toLowerCase().includes(kw) || (m.model_item_key || '').toLowerCase().includes(kw)
-  );
-  $('#models-count').textContent = `${cachedModels.length} 个模型`;
+  const enabledN = cachedModels.filter(m => m.enabled !== false).length;
+  const list = cachedModels.filter(m => {
+    const isOn = m.enabled !== false;
+    if (modelFilter === 'on' && !isOn) return false;
+    if (modelFilter === 'off' && isOn) return false;
+    if (!kw) return true;
+    return (m.id || '').toLowerCase().includes(kw) ||
+           (m.display || '').toLowerCase().includes(kw) ||
+           (m.model_item_key || '').toLowerCase().includes(kw);
+  });
+  $('#models-count').textContent = `已启用 ${enabledN} / 共 ${cachedModels.length} 个`;
   const rows = list.map(m => {
+    const isOn = m.enabled !== false;
     const tr = modelTestResults[m.id];
-    let statusCell = '<span style="color:var(--fg-3);font-size:12px">未测试</span>';
-    if (tr === 'testing') statusCell = '<span class="pill blue"><span class="dot pulsing"></span>测试中…</span>';
-    else if (tr && tr.ok) statusCell = `<span class="pill ok" title="回复: ${esc(tr.reply || '')}">${fmtNum(tr.latency_ms)} ms</span>`;
-    else if (tr && !tr.ok) statusCell = `<span class="pill bad" title="${esc(tr.error || '失败')}">失败</span>`;
+    let statusCell = isOn
+      ? '<span style="color:var(--fg-3);font-size:12px">未测试</span>'
+      : '<span class="pill bad" style="opacity:.85">已隐藏</span>';
+    if (isOn) {
+      if (tr === 'testing') statusCell = '<span class="pill blue"><span class="dot pulsing"></span>测试中…</span>';
+      else if (tr && tr.ok) statusCell = `<span class="pill ok" title="回复: ${esc(tr.reply || '')}">${fmtLatency(tr.latency_ms)}</span>`;
+      else if (tr && !tr.ok) statusCell = `<span class="pill bad" title="${esc(tr.error || '失败')}">失败</span>`;
+    }
 
-    return `<tr>
+    const rowStyle = isOn ? '' : ' style="opacity:.58"';
+    return `<tr${rowStyle}>
       <td>
         <span class="mono copyable" data-copy-model="${esc(m.id)}" title="点击复制模型名" style="color:var(--fg);font-weight:600">${esc(m.id)}</span>
         ${m.is_default ? ' <span class="pill ok" style="padding:2px 7px;font-size:11px">默认</span>' : ''}
+        ${isOn ? '' : ' <span class="tag" style="font-size:11px">API 不可见</span>'}
       </td>
       <td>${esc(m.display || '—')}</td>
       <td class="mono">${esc(m.model_item_key || '—')}</td>
@@ -1661,15 +2458,44 @@ function renderModelsAdmin() {
       <td title="${fmtNum(m.context_length)} tokens">${esc(fmtCtx(m.context_length))}</td>
       <td class="mono">${esc(m.memory_profile || '—')}</td>
       <td><span class="tag">${esc(m.ratio || '—')}</span></td>
+      <td>${renderEfforts(m.reasoning_levels, m.default_effort)}</td>
       <td>${statusCell}</td>
-      <td><button class="ghost sm" data-test-model="${esc(m.id)}" ${tr === 'testing' ? 'disabled' : ''}>测试</button></td>
+      <td style="white-space:nowrap">
+        <div class="row" style="gap:6px;flex-wrap:nowrap">
+          ${isOn ? `<button class="ghost sm" data-test-model="${esc(m.id)}">测试</button>` : ''}
+          <button class="${isOn ? 'danger' : 'soft'} sm" data-toggle-model="${esc(m.id)}" data-next="${isOn ? '0' : '1'}">${isOn ? '移除' : '恢复'}</button>
+        </div>
+      </td>
     </tr>`;
   }).join('');
-  $('#t-models').innerHTML = `<thead><tr><th>模型名</th><th>显示名</th><th>豆包 key</th><th>item_id</th><th>上下文</th><th>memory_profile</th><th>倍率</th><th>连通性</th><th>操作</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="9" class="empty">没有配置模型或未连接网关</td></tr>'}</tbody>`;
+  $('#t-models').innerHTML = `<thead><tr><th>模型名</th><th>显示名</th><th>豆包 key</th><th>item_id</th><th>上下文</th><th>memory_profile</th><th>倍率</th><th>思考强度</th><th>状态 / 连通性</th><th>操作</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="10" class="empty">没有匹配的模型</td></tr>'}</tbody>`;
 }
 
-$('#t-models').addEventListener('click', e => {
+$('#t-models').addEventListener('click', async e => {
+  const tg = e.target.closest('button[data-toggle-model]');
+  if (tg) {
+    const mid = tg.dataset.toggleModel;
+    const nextEnabled = tg.dataset.next === '1';
+    tg.disabled = true;
+    try {
+      const r = await api(`/api/models/${encodeURIComponent(mid)}/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      if (r && r.ok) {
+        toast(nextEnabled ? `已恢复模型 ${mid}，API 现可正常调用` : `已移除模型 ${mid}，API 与客户端将不再显示或允许调用`);
+        await loadModelsAdmin();
+        if (typeof loadChatModels === 'function') loadChatModels();
+      } else {
+        toast(r?.error?.message || r?.detail || '操作失败', 'err');
+      }
+    } finally {
+      tg.disabled = false;
+    }
+    return;
+  }
   const cp = e.target.closest('[data-copy-model]');
   if (cp) { copyText(cp.dataset.copyModel, `已复制模型名：${cp.dataset.copyModel}`); return; }
   const btn = e.target.closest('button[data-test-model]');
@@ -1686,7 +2512,7 @@ async function testModel(name) {
   });
   modelTestResults[name] = r;
   renderModelsAdmin();
-  if (r.ok) toast(`${name} 正常 · ${r.latency_ms}ms`);
+  if (r.ok) toast(`${name} 正常 · ${fmtLatency(r.latency_ms)}`);
   else toast(`${name} 失败：${r.error || '未知错误'}`, 'err');
   return r;
 }
@@ -1727,26 +2553,31 @@ function renderLogs() {
     if (logFilter === 'ok' && l.status !== 200) return false;
     if (logFilter === 'err' && l.status === 200) return false;
     if (!kw) return true;
-    return (l.model || '').toLowerCase().includes(kw) ||
+    return (l.account || '').toLowerCase().includes(kw) ||
+           (l.model || '').toLowerCase().includes(kw) ||
            (l.conv || '').toLowerCase().includes(kw) ||
            (l.error || '').toLowerCase().includes(kw);
   });
   const rows = list.map((l, idx) => {
     const ok = l.status === 200;
-    const latCls = Number(l.latency_ms) > 15000 ? 'style="color:var(--warn);font-weight:600"' : '';
+    const latStyle = Number(l.latency_ms) > 15000 ? 'white-space:nowrap;color:var(--warn);font-weight:600' : 'white-space:nowrap';
     const errText = l.error || '';
+    const acctHtml = l.account
+      ? `<span class="tag" style="font-weight:600;white-space:nowrap">${esc(l.account)}</span>`
+      : '<span style="color:var(--fg-3)">—</span>';
     return `<tr>
       <td class="mono" style="white-space:nowrap">${esc(l.ts)}</td>
       <td><span class="tag">${esc(l.model || '-')}</span></td>
+      <td style="white-space:nowrap">${acctHtml}</td>
       <td>${ok ? '<span class="pill ok">200</span>' : `<span class="pill bad">${esc(l.status)}</span>`}</td>
-      <td ${latCls}>${fmtNum(l.latency_ms)} ms</td>
+      <td class="mono" style="${latStyle}" title="${fmtNum(l.latency_ms)} ms">${fmtLatency(l.latency_ms)}</td>
       <td>${fmtNum(l.chars)}</td>
       <td class="mono">${esc(l.conv || '—')}</td>
       <td>${errText ? `<button class="ghost sm" data-log-err="${idx}" title="点击查看完整报错">${esc(errText.slice(0, 42))}${errText.length > 42 ? '…' : ''}</button>` : '<span style="color:var(--fg-3)">—</span>'}</td>
     </tr>`;
   }).join('');
-  $('#t-logs').innerHTML = `<thead><tr><th>时间</th><th>模型</th><th>状态</th><th>耗时</th><th>字符</th><th>会话</th><th>错误信息</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="7" class="empty">暂无匹配的请求日志（在测试台发送一条消息后会自动记录）</td></tr>'}</tbody>`;
+  $('#t-logs').innerHTML = `<thead><tr><th>时间</th><th>模型</th><th>调度账号</th><th>状态</th><th>耗时</th><th>字符</th><th>会话</th><th>错误信息</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="8" class="empty">暂无匹配的请求日志（发起 API 调用或测试后会自动记录）</td></tr>'}</tbody>`;
   $('#t-logs').dataset.rendered = '1';
   $('#t-logs')._list = list;
 }
@@ -1756,7 +2587,7 @@ $('#t-logs').addEventListener('click', e => {
   if (!btn) return;
   const item = ($('#t-logs')._list || [])[Number(btn.dataset.logErr)];
   if (!item) return;
-  openModal('请求错误详情', `<div style="margin-bottom:10px;font-size:12.5px;color:var(--fg-3)">时间：${esc(item.ts)} · 模型：${esc(item.model)} · 状态：${esc(item.status)}</div><pre>${esc(item.error)}</pre>`);
+  openModal('请求错误详情', `<div style="margin-bottom:10px;font-size:12.5px;color:var(--fg-3)">时间：${esc(item.ts)} · 账号：${esc(item.account || '—')} · 模型：${esc(item.model)} · 状态：${esc(item.status)}</div><pre>${esc(item.error)}</pre>`);
 });
 
 /* ---------- 7. 对话测试台 + 轻量安全 Markdown ---------- */
@@ -2101,28 +2932,43 @@ $('#t-msg').addEventListener('input', function() {
 });
 
 /* ---------- 8. 设置与接入 ---------- */
+function getPublicBaseUrl() {
+  try {
+    const loc = window.location;
+    if (loc && loc.origin && loc.origin !== 'null') {
+      if (loc.port === '8860') {
+        return `${loc.protocol}//${loc.hostname}:8850`;
+      }
+      return loc.origin.replace(/\/$/, '');
+    }
+  } catch {}
+  return (cachedSettings.gw_base || 'http://127.0.0.1:8850').replace(/\/$/, '');
+}
+
 async function loadSettings() {
   const d = await api('/api/settings');
   cachedSettings = d || {};
-  $('#gwbase').textContent = d.gw_base || '-';
-  $('#p-settings').textContent = JSON.stringify(d, null, 2);
+  const pubUrl = getPublicBaseUrl();
+  $('#gwbase').textContent = pubUrl;
+  $('#gwbase').title = '当前对外接入地址（内部网关: ' + (d.gw_base || '-') + '）';
+  $('#p-settings').textContent = JSON.stringify({ ...d, public_base_url: pubUrl }, null, 2);
 
   $('#settings-cards').innerHTML = `
     <div class="kv-item">
-      <div class="k">网关地址（GW_BASE）</div>
-      <div class="v">${esc(d.gw_base || '—')}</div>
+      <div class="k">对外接入地址（自动适配当前 URL）</div>
+      <div class="v mono copyable" onclick="copyText('${esc(pubUrl + '/v1')}')" title="点击复制 Base URL">${esc(pubUrl + '/v1')}</div>
     </div>
     <div class="kv-item">
-      <div class="k">面板调用密钥（GW_KEY）</div>
-      <div class="v">${d.gw_key_set ? '<span class="pill ok"><span class="dot"></span>已配置</span>' : '<span class="pill warn"><span class="dot"></span>未设置（可在环境变量中配置）</span>'}</div>
+      <div class="k">内部网关地址（GW_BASE）</div>
+      <div class="v mono">${esc(d.gw_base || '—')}</div>
     </div>
     <div class="kv-item">
       <div class="k">账号同步文件（ACCOUNTS_FILE）</div>
-      <div class="v">${esc(d.accounts_file || '—')}</div>
+      <div class="v mono">${esc(d.accounts_file || '—')}</div>
     </div>
     <div class="kv-item">
       <div class="k">面板数据库路径（DB_PATH）</div>
-      <div class="v">${esc(d.db_path || '—')}</div>
+      <div class="v mono">${esc(d.db_path || '—')}</div>
     </div>`;
   renderSnippet();
 }
@@ -2134,8 +2980,9 @@ function setSnippet(kind) {
 }
 
 function renderSnippet() {
-  const gw = (cachedSettings.gw_base || 'http://127.0.0.1:8850').replace(/\/$/, '');
+  const gw = getPublicBaseUrl();
   const baseV1 = gw + '/v1';
+  const defModel = (cachedModels.find(m => m.enabled !== false && m.is_default) || cachedModels.find(m => m.enabled !== false))?.id || 'deepseek-v4-flash';
   let code = '';
   if (currentSnippet === 'python') {
     code = `from openai import OpenAI
@@ -2146,21 +2993,32 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="deepseek-v4-flash",
+    model="${defModel}",
     messages=[{"role": "user", "content": "你好，介绍一下你自己"}],
 )
 print(resp.choices[0].message.content)`;
   } else if (currentSnippet === 'curl') {
-    code = `curl ${baseV1}/chat/completions \\
+    code = `# OpenAI Chat Completions
+curl ${baseV1}/chat/completions \\
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer sk-请替换为你生成的密钥" \\
   -d '{
-    "model": "deepseek-v4-flash",
+    "model": "${defModel}",
     "stream": true,
     "messages": [{"role": "user", "content": "你好"}]
+  }'
+
+# OpenAI Responses API（Codex CLI / sub2api）
+curl ${baseV1}/responses \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer sk-请替换为你生成的密钥" \\
+  -d '{
+    "model": "${defModel}",
+    "stream": true,
+    "input": "你好"
   }'`;
   } else if (currentSnippet === 'anthropic') {
-    code = `# Anthropic Messages API（支持文本与 thinking 对话，暂不支持 tool_use）
+    code = `# Anthropic Messages API（Claude Code / 支持 thinking、图片与 tool_use / MCP 工具调用）
 export ANTHROPIC_BASE_URL="${gw}"
 export ANTHROPIC_API_KEY="sk-请替换为你生成的密钥"
 
@@ -2169,19 +3027,23 @@ curl ${gw}/v1/messages \\
   -H "x-api-key: sk-请替换为你生成的密钥" \\
   -H "anthropic-version: 2023-06-01" \\
   -d '{
-    "model": "deepseek-v4-flash",
+    "model": "${defModel}",
     "max_tokens": 2048,
     "stream": true,
     "messages": [{"role": "user", "content": "你好"}]
   }'`;
   } else {
-    code = `# OpenAI 兼容客户端（Cherry Studio / ChatBox / OneAPI 等）
+    code = `# OpenAI 兼容客户端（Cherry Studio / RikkaHub / sub2api / Cursor / OneAPI 等）
 API 地址 (Base URL): ${baseV1}
+Anthropic 地址:      ${gw}
+Responses 地址:      ${baseV1}/responses
 API 密钥 (API Key):  在左侧「密钥与用量」页签生成
 
 # 环境变量方式
 export OPENAI_BASE_URL="${baseV1}"
-export OPENAI_API_KEY="sk-请替换为你生成的密钥"`;
+export OPENAI_API_KEY="sk-请替换为你生成的密钥"
+export ANTHROPIC_BASE_URL="${gw}"
+export ANTHROPIC_API_KEY="sk-请替换为你生成的密钥"`;
   }
   $('#snippet-code').textContent = code;
 }
@@ -2195,5 +3057,82 @@ setInterval(() => {
   if (currentView === 'overview' && !document.hidden) loadOverview();
 }, 15000);
 </script>
+
+<div id="acc-test-modal" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,.55);backdrop-filter:blur(2px);align-items:center;justify-content:center;padding:16px">
+  <div style="width:100%;max-width:560px;background:var(--surface);color:var(--fg);border:1px solid var(--border);border-radius:16px;box-shadow:var(--shadow-lg);overflow:hidden;display:flex;flex-direction:column">
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:16px 20px;border-bottom:1px solid var(--border)">
+      <h3 style="margin:0;font-size:16px;font-weight:600;color:var(--fg)">测试账号连接</h3>
+      <button class="ghost sm" onclick="closeAccTestModal()" style="padding:4px 10px;font-size:16px;line-height:1">×</button>
+    </div>
+    <div id="atm-body" style="padding:16px 20px;display:flex;flex-direction:column;gap:14px;max-height:78vh;overflow:auto">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px 14px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);font-size:12.5px">
+        <div>
+          <div style="color:var(--fg-3);margin-bottom:2px">请求开始（本地时间）</div>
+          <div id="atm-start" class="mono">—</div>
+        </div>
+        <div>
+          <div style="color:var(--fg-3);margin-bottom:2px">请求完成（本地时间）</div>
+          <div id="atm-end" class="mono">—</div>
+        </div>
+        <div>
+          <div style="color:var(--fg-3);margin-bottom:2px">总耗时</div>
+          <div id="atm-latency" class="mono" style="font-weight:600">—</div>
+        </div>
+        <div>
+          <div style="color:var(--fg-3);margin-bottom:2px">出口通道 / 协议</div>
+          <div id="atm-route" class="mono">—</div>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border)">
+        <div style="display:flex;align-items:center;gap:10px">
+          <div style="width:36px;height:36px;border-radius:10px;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px">豆</div>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <strong id="atm-name" style="font-size:14.5px;color:var(--fg)">—</strong>
+              <span id="atm-prio" class="tag" style="font-weight:600">优先级 10</span>
+            </div>
+            <div id="atm-note" style="font-size:12px;color:var(--fg-3);margin-top:2px">—</div>
+          </div>
+        </div>
+        <span id="atm-state" class="pill ok"><span class="dot"></span>启用</span>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <label style="font-size:13px;font-weight:500;color:var(--fg-2)">选择测试模型（上游同步清单）</label>
+        <input type="hidden" id="atm-model" value="">
+        <button type="button" id="atm-model-btn" class="atm-select-btn" aria-haspopup="listbox" aria-expanded="false">
+          <span class="atm-select-val">
+            <span id="atm-model-btn-name" class="atm-select-name">加载模型列表…</span>
+            <span id="atm-model-btn-id" class="atm-select-id" style="display:none"></span>
+          </span>
+          <svg class="atm-select-caret" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5L10 12l4.5-4.5"/></svg>
+        </button>
+      </div>
+
+      <div id="atm-console" class="mono" style="background:var(--code-block-bg,#0f172a);color:#e2e8f0;border:1px solid var(--border);border-radius:12px;padding:14px 16px;font-size:12.5px;line-height:1.7;min-height:145px;max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word"></div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--fg-3);gap:10px;flex-wrap:wrap">
+        <span id="atm-model-tag" class="mono">测试模型：—</span>
+        <label style="display:flex;align-items:center;gap:6px">
+          <span>提示词：</span>
+          <input id="atm-prompt" value="你好" style="height:28px;padding:0 8px;border-radius:6px;border:1px solid var(--border-strong);width:140px;font-size:12px">
+        </label>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:flex-end;gap:10px;padding:12px 20px;border-top:1px solid var(--border)">
+      <button class="ghost" onclick="closeAccTestModal()">关闭</button>
+      <button id="atm-run-btn" onclick="runAccTestModal()">开始测试</button>
+    </div>
+  </div>
+</div>
+
+<div id="atm-model-menu" class="atm-menu" role="listbox" aria-label="选择测试模型">
+  <div class="atm-menu-search-wrap">
+    <input type="text" id="atm-model-search" class="atm-menu-search" placeholder="搜索模型名称或 ID…" autocomplete="off">
+  </div>
+  <div id="atm-model-list" class="atm-menu-list"></div>
+</div>
+
 </body>
 </html>

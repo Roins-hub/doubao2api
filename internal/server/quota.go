@@ -79,7 +79,8 @@ func (s *Server) adminQuota(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
 	req.Header.Set("Cookie", cookie)
 
-	resp, err := s.http.Do(req)
+	acctQ, _ := s.account(name)
+	resp, err := s.httpClientFor(acctQ).Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusOK, quotaResult{Account: name, Error: err.Error()})
 		return

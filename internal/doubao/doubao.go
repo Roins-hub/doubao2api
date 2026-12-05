@@ -23,9 +23,11 @@ import (
 
 // Msg OpenAI 风格消息。
 type Msg struct {
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Role       string           `json:"role"`
+	Name       string           `json:"name,omitempty"`
+	Content    json.RawMessage  `json:"content"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	ToolCalls  []OpenAIToolCall `json:"tool_calls,omitempty"`
 }
 
 // ChatRequest 客户端请求（只取本网关用得到的字段）。
@@ -41,7 +43,9 @@ type ChatRequest struct {
 	StreamOpts  *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
-	ReasoningEffort string `json:"reasoning_effort"`
+	ReasoningEffort string          `json:"reasoning_effort"`
+	Tools           []OpenAITool    `json:"tools,omitempty"`
+	ToolChoice      json.RawMessage `json:"tool_choice,omitempty"`
 }
 
 // Text 提取 content 的纯文本。
@@ -85,8 +89,11 @@ type BuildOptions struct {
 	LocalDeviceID   string
 	WorkMode        bool
 
-	ConversationID string // 已有会话则带上
-	Flatten        bool   // 首轮把历史拼成一段
+	ConversationID string          // 已有会话则带上
+	Flatten        bool            // 首轮把历史拼成一段
+	Images         []UploadedImage // 已上传注册到豆包的图片附件
+	Tools          []ToolDef       // 客户端声明的工具/MCP 清单
+	ToolChoice     string          // auto / none / required / tool:<name>
 }
 
 // BuildBody 构造 /chat/completion 的请求体。
@@ -94,39 +101,105 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 	if len(req.Messages) == 0 {
 		return nil, fmt.Errorf("messages 不能为空")
 	}
-	// 最后一条 user 文本及其下标
-	lastUser := ""
-	lastUserIdx := -1
+	// 收集末尾最新一轮用户输入（兼容纯图片、以及多条并行 role=tool 返回）
+	lastTurnStart := len(req.Messages)
 	for i := len(req.Messages) - 1; i >= 0; i-- {
-		if req.Messages[i].Role == "user" {
-			lastUser = req.Messages[i].Text()
-			lastUserIdx = i
+		r := strings.ToLower(strings.TrimSpace(req.Messages[i].Role))
+		if r == "user" || r == "tool" {
+			lastTurnStart = i
+		} else {
 			break
 		}
 	}
-	if lastUser == "" {
+	// 若末尾不是 user/tool（例如某些兼容客户端），回退查找最后一条 user/tool
+	lastTurnEnd := len(req.Messages)
+	if lastTurnStart >= len(req.Messages) {
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			r := strings.ToLower(strings.TrimSpace(req.Messages[i].Role))
+			if r == "user" || r == "tool" {
+				lastTurnStart = i
+				lastTurnEnd = i + 1
+				break
+			}
+		}
+	}
+
+	formatMsgBody := func(m Msg) string {
+		var sb strings.Builder
+		if t := strings.TrimSpace(m.Text()); t != "" {
+			sb.WriteString(t)
+		}
+		for _, tc := range m.ToolCalls {
+			if sb.Len() > 0 {
+				sb.WriteString("\n")
+			}
+			args := strings.TrimSpace(tc.Function.Arguments)
+			if args == "" {
+				args = "{}"
+			}
+			sb.WriteString(ToolCallOpenTag + `{"name":`)
+			nb, _ := json.Marshal(tc.Function.Name)
+			sb.Write(nb)
+			sb.WriteString(`,"arguments":` + args + `}` + ToolCallCloseTag)
+		}
+		return sb.String()
+	}
+
+	hasAnyImg := len(o.Images) > 0
+	var lastTurnParts []string
+	if lastTurnStart < lastTurnEnd {
+		for i := lastTurnStart; i < lastTurnEnd; i++ {
+			m := req.Messages[i]
+			if m.HasImages() {
+				hasAnyImg = true
+			}
+			t := strings.TrimSpace(m.Text())
+			if strings.ToLower(strings.TrimSpace(m.Role)) == "tool" {
+				hdr := "[工具返回"
+				if m.Name != "" {
+					hdr += " name=" + m.Name
+				}
+				if m.ToolCallID != "" {
+					hdr += " id=" + m.ToolCallID
+				}
+				hdr += "]\n"
+				lastTurnParts = append(lastTurnParts, hdr+t)
+			} else if t != "" {
+				lastTurnParts = append(lastTurnParts, t)
+			}
+		}
+	}
+	lastUser := strings.Join(lastTurnParts, "\n\n")
+	if lastTurnStart >= lastTurnEnd || (lastUser == "" && !hasAnyImg) {
 		return nil, fmt.Errorf("缺少 user 消息")
+	}
+	if lastUser == "" && hasAnyImg {
+		lastUser = "请查看图片"
 	}
 
 	text := lastUser
 	if o.ConversationID == "" && o.Flatten {
 		// 首轮：把历史与 system 提示压成一段，避免丢上下文
 		var b strings.Builder
-		for i, m := range req.Messages {
-			if i == lastUserIdx {
-				continue
-			}
-			t := strings.TrimSpace(m.Text())
+		for i := 0; i < lastTurnStart; i++ {
+			m := req.Messages[i]
+			t := formatMsgBody(m)
 			if t == "" {
 				continue
 			}
-			switch m.Role {
+			switch strings.ToLower(strings.TrimSpace(m.Role)) {
 			case "system", "developer":
 				b.WriteString("系统指令：")
 			case "user":
 				b.WriteString("用户：")
 			case "assistant":
 				b.WriteString("助手：")
+			case "tool":
+				b.WriteString("工具返回")
+				if m.Name != "" {
+					b.WriteString("(" + m.Name + ")")
+				}
+				b.WriteString("：")
 			default:
 				b.WriteString(m.Role + "：")
 			}
@@ -135,6 +208,29 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 		}
 		if b.Len() > 0 {
 			text = b.String() + "用户：" + lastUser
+		}
+	}
+
+	// 工作模式下若未启用本地 Agent 桥接：
+	// - 携带客户端 tools/MCP 时注入通用工具调用协议；
+	// - 未携带 tools 时注入纯文本 API 约束，防止豆包内置云端 Agent 去读 skill/写沙箱文件导致长任务卡死。
+	hasClientTools := len(o.Tools) > 0 && o.ToolChoice != "none"
+	if o.WorkMode && !o.AgentTools && strings.TrimSpace(text) != "" {
+		if o.ConversationID == "" {
+			if hasClientTools {
+				text = BuildToolPrompt(o.Tools, o.ToolChoice) + text
+			} else {
+				const noBuiltinToolGuard = "[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建外部文件，直接把完整回答与代码输出在当前回复正文中。\n\n"
+				text = noBuiltinToolGuard + text
+			}
+		} else if hasClientTools {
+			reminder := "[系统提醒] 严禁调用豆包内置沙箱/文件/技能工具；如需调用外部客户端或MCP工具请用 " + ToolCallOpenTag + `{"name":"...","arguments":{...}}` + ToolCallCloseTag + "，否则直接用纯文本回复用户。"
+			if strings.HasPrefix(o.ToolChoice, "tool:") {
+				reminder = fmt.Sprintf("[强制要求] 本轮必须用 %s 调用工具 %q。", ToolCallOpenTag, strings.TrimPrefix(o.ToolChoice, "tool:"))
+			}
+			text = text + "\n\n" + reminder
+		} else {
+			text = text + "\n\n[系统提醒：严禁调用豆包内置沙箱、技能文档或文件读写/交付工具，不要在后台处理或创建外部文件，请直接用纯文本或代码块回复用户。]"
 		}
 	}
 
@@ -169,7 +265,7 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 		},
 		"messages": []any{map[string]any{
 			"local_message_id": msgID,
-			"content_block":    []any{block},
+			"content_block":    buildContentBlocks(block, o.Images),
 			"message_status":   0,
 		}},
 	}
@@ -396,6 +492,11 @@ func Pump(r io.Reader, sink Sink) error {
 									StreamingTitle string `json:"streaming_title"`
 									FinishTitle    string `json:"finish_title"`
 								} `json:"thinking_block"`
+								FileOperationBlock *struct {
+									Header *struct {
+										Summary string `json:"summary"`
+									} `json:"header"`
+								} `json:"file_operation_block"`
 							} `json:"content"`
 						} `json:"content_block"`
 					} `json:"patch_value"`
@@ -420,6 +521,10 @@ func Pump(r io.Reader, sink Sink) error {
 							if t != "" {
 								sink.OnReasoning(t)
 							}
+						}
+					case 10019:
+						if b.Content.FileOperationBlock != nil && b.Content.FileOperationBlock.Header != nil && b.Content.FileOperationBlock.Header.Summary != "" {
+							sink.OnReasoning("[" + b.Content.FileOperationBlock.Header.Summary + "]")
 						}
 					}
 				}
@@ -613,4 +718,27 @@ func localConnectors(enabled bool) []any {
 		"connectorId":  localConnectorID,
 		"mcpToolsList": tools,
 	}}
+}
+
+func buildContentBlocks(textBlock map[string]any, images []UploadedImage) []any {
+	if len(images) == 0 {
+		return []any{textBlock}
+	}
+	atts := make([]any, 0, len(images))
+	for _, img := range images {
+		atts = append(atts, img.Attachment())
+	}
+	attBlock := map[string]any{
+		"block_type":    10052,
+		"block_id":      uuid(),
+		"parent_id":     "",
+		"meta_info":     []any{},
+		"extra_info":    map[string]any{},
+		"append_fields": []any{},
+		"content": map[string]any{
+			"attachment_block": map[string]any{"attachments": atts},
+			"pc_event_block":   "",
+		},
+	}
+	return []any{attBlock, textBlock}
 }

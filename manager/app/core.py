@@ -43,6 +43,13 @@ def db() -> sqlite3.Connection:
             chars INTEGER, conv TEXT, account TEXT, error TEXT
         )"""
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+    if "local_app_id" not in cols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN local_app_id TEXT DEFAULT '582478'")
+    if "proxy" not in cols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN proxy TEXT DEFAULT ''")
+    if "priority" not in cols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN priority INTEGER DEFAULT 10")
     conn.commit()
     return conn
 
@@ -138,7 +145,7 @@ def sync_accounts() -> dict:
     conn = db()
     try:
         rows = conn.execute(
-            "SELECT name,cookie,device_id,web_id,note FROM accounts WHERE enabled=1"
+            "SELECT name,cookie,device_id,web_id,note,local_app_id,proxy,priority FROM accounts WHERE enabled=1 ORDER BY priority ASC, created_at ASC"
         ).fetchall()
     finally:
         conn.close()
@@ -150,7 +157,9 @@ def sync_accounts() -> dict:
                 "device_id": r["device_id"],
                 "web_id": r["web_id"],
                 "note": r["note"],
-                "local_app_id": "582478",
+                "local_app_id": (r["local_app_id"] or "582478"),
+                "proxy": (r["proxy"] or ""),
+                "priority": int(r["priority"] if r["priority"] is not None else 10),
             }
             for r in rows
         ]

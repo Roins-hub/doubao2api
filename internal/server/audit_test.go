@@ -266,7 +266,7 @@ func TestSecurityAndHelpers(t *testing.T) {
 		seen[u] = true
 	}
 
-	if normalizeEffort("low") != "1" || normalizeEffort("high") != "3" || normalizeEffort("none") != "0" {
+	if normalizeEffort("low") != "3" || normalizeEffort("high") != "5" || normalizeEffort("none") != "0" {
 		t.Fatalf("normalizeEffort failed")
 	}
 }

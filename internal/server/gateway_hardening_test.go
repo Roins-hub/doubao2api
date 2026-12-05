@@ -69,8 +69,8 @@ func TestModelSuffixAndThinkTag(t *testing.T) {
 	if !strings.Contains(b2, `"reasoning_effort":"0"`) {
 		t.Fatalf("-nothink should set reasoning_effort=0: %s", b2)
 	}
-	if !strings.Contains(b3, `"reasoning_effort":"1"`) {
-		t.Fatalf("-low should set reasoning_effort=1: %s", b3)
+	if !strings.Contains(b3, `"reasoning_effort":"3"`) {
+		t.Fatalf("-low should set reasoning_effort=3: %s", b3)
 	}
 }
 

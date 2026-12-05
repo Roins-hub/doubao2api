@@ -18,6 +18,8 @@ type Account struct {
 	WebID      string `json:"web_id"`      // 可选
 	LocalAppID string `json:"local_app_id"`// 默认 582478
 	Note       string `json:"note"`
+	Proxy      string `json:"proxy,omitempty"`    // 可选：单账号独立家宽代理
+	Priority   int    `json:"priority,omitempty"` // 调度优先级（数字越小越优先，默认 10）
 }
 
 // WorkMode 工作模式参数。
@@ -39,8 +41,10 @@ type ModelParam struct {
 	TotalWindowSize string `json:"total_window_size"`
 	ItemID          string `json:"item_id"`  // 豆包 item_id（部分模型需要）
 	Ratio           string `json:"ratio"`    // 价格倍率，如 0.95x
-	Display         string `json:"display"`  // 中文显示名
-	Enabled         *bool  `json:"enabled"`  // 是否对外暴露（缺省 true）
+	Display         string   `json:"display"`                    // 中文显示名
+	Enabled         *bool    `json:"enabled"`                    // 是否对外暴露（缺省 true）
+	ReasoningLevels []string `json:"reasoning_levels,omitempty"` // 支持的思考强度档位
+	DefaultEffort   string   `json:"default_effort,omitempty"`   // 默认思考强度
 }
 
 // CheckinConfig 每日自动签到配置。
@@ -76,6 +80,7 @@ type Config struct {
 		HeartbeatSeconds int               `json:"heartbeat_seconds"`
 		UserAgent        string            `json:"user_agent"`
 		FlattenHistory   bool              `json:"flatten_history"`
+		Proxy            string            `json:"proxy,omitempty"` // 可选：全局默认上游代理
 	} `json:"upstream"`
 
 	Accounts []Account `json:"accounts"`

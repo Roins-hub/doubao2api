@@ -18,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import core
+from . import core, qr_login, model_sync, proxy_util
 
 app = FastAPI(title="doubao-manager", version="1.0")
 PANEL_AUTH = os.environ.get("PANEL_AUTH", "")  # "user:pass"，空=不鉴权
@@ -153,6 +153,8 @@ class AccountIn(BaseModel):
     device_id: str = ""
     web_id: str = ""
     note: str = ""
+    proxy: str = ""
+    priority: int = 10
 
 
 class TestIn(BaseModel):
@@ -202,7 +204,7 @@ def overview():
 def list_accounts():
     conn = core.db()
     rows = conn.execute(
-        "SELECT name,device_id,web_id,note,enabled,created_at FROM accounts ORDER BY created_at"
+        "SELECT name,device_id,web_id,note,enabled,created_at,local_app_id,proxy,priority FROM accounts ORDER BY priority ASC, created_at ASC"
     ).fetchall()
     conn.close()
     items = [dict(r) for r in rows]
@@ -222,23 +224,44 @@ def list_accounts():
 @app.post("/api/accounts")
 def upsert_account(a: AccountIn):
     name = a.name.strip()
-    cookie = " ".join(a.cookie.replace("\r", " ").replace("\n", " ").split())
-    if not name or not cookie:
+    raw_cookie = a.cookie.strip()
+    if not name or not raw_cookie:
         raise HTTPException(400, "name/cookie 必填")
+    try:
+        acct_proxy = proxy_util.validate_proxy_url(a.proxy)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    probed = qr_login.probe_cookie_account(raw_cookie, proxy=acct_proxy)
+    cookie = probed["cookie"]
+    if not probed["valid"]:
+        raise HTTPException(400, "Cookie 校验失败（未通过豆包登录态检查），请确认已复制完整 Cookie（需含 sessionid）且未退出登录")
+    dev_id = a.device_id.strip() or probed["device_id"]
+    web_id = a.web_id.strip() or probed["web_id"] or dev_id
+    local_app_id = probed["local_app_id"]
+    prof_cn = "桌面版" if local_app_id == "582478" else "网页版"
+    note = a.note.strip() or (f"{prof_cn} · {probed['nickname']}" if probed["nickname"] else prof_cn)
     conn = core.db()
     try:
         conn.execute(
-            "INSERT INTO accounts(name,cookie,device_id,web_id,note,enabled) VALUES(?,?,?,?,?,1) "
+            "INSERT INTO accounts(name,cookie,device_id,web_id,note,local_app_id,proxy,priority,enabled) VALUES(?,?,?,?,?,?,?,?,1) "
             "ON CONFLICT(name) DO UPDATE SET cookie=excluded.cookie,device_id=excluded.device_id,"
-            "web_id=excluded.web_id,note=excluded.note,enabled=1",
-            (name, cookie, a.device_id.strip(), a.web_id.strip(), a.note.strip()),
+            "web_id=excluded.web_id,note=excluded.note,local_app_id=excluded.local_app_id,proxy=excluded.proxy,priority=excluded.priority,enabled=1",
+            (name, cookie, dev_id, web_id, note, local_app_id, acct_proxy, max(1, min(999, int(a.priority or 10)))),
         )
         conn.commit()
     finally:
         conn.close()
     reload_res = core.sync_accounts()
     core.gw_json("POST", "/admin/cookie", {"name": name, "cookie": cookie})
-    return {"ok": True, "reload": reload_res}
+    return {
+        "ok": True,
+        "valid": True,
+        "profile": probed["profile"],
+        "local_app_id": local_app_id,
+        "nickname": probed["nickname"],
+        "device_id": dev_id,
+        "reload": reload_res,
+    }
 
 
 @app.delete("/api/accounts/{name}")
@@ -267,6 +290,56 @@ def toggle_account(name: str):
         conn.close()
     return {"ok": True, "enabled": new, "reload": core.sync_accounts()}
 
+
+
+
+class QRStartIn(BaseModel):
+    name: str = ""
+    note: str = ""
+    proxy: str = ""
+
+
+def _save_qr_account(name: str, cookie: str, device_id: str, web_id: str, note: str, local_app_id: str = "582478", proxy: str = "") -> None:
+    conn = core.db()
+    try:
+        conn.execute(
+            "INSERT INTO accounts(name,cookie,device_id,web_id,note,local_app_id,proxy,enabled)"
+            " VALUES(?,?,?,?,?,?,?,1)"
+            " ON CONFLICT(name) DO UPDATE SET"
+            " cookie=excluded.cookie, device_id=excluded.device_id,"
+            " web_id=excluded.web_id, note=excluded.note, local_app_id=excluded.local_app_id, proxy=excluded.proxy, enabled=1",
+            (name, cookie, device_id, web_id, note, local_app_id, proxy),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    core.sync_accounts()
+    core.gw_json("POST", "/admin/cookie", {"name": name, "cookie": cookie})
+
+
+@app.post("/api/accounts/qr/start")
+def qr_start(req: QRStartIn):
+    try:
+        return qr_login.QR_MANAGER.start(name=req.name, note=req.note, proxy=req.proxy)
+    except Exception as exc:
+        print(f"[qr_start] {exc}", flush=True)
+        raise HTTPException(502, str(exc))
+
+
+@app.get("/api/accounts/qr/poll/{session_id}")
+def qr_poll(session_id: str):
+    try:
+        return qr_login.QR_MANAGER.poll(session_id, _save_qr_account)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:
+        print(f"[qr_poll] {session_id}: {exc}", flush=True)
+        raise HTTPException(502, str(exc))
+
+
+@app.post("/api/accounts/qr/cancel/{session_id}")
+def qr_cancel(session_id: str):
+    return qr_login.QR_MANAGER.cancel(session_id)
 
 # ---------------- 模型 ----------------
 @app.get("/api/models")
@@ -307,6 +380,64 @@ def usage(days: int = 7):
 @app.get("/api/models/admin")
 def models_admin():
     return core.gw_json("GET", "/admin/models")
+
+@app.post("/api/models/sync")
+def models_sync():
+    try:
+        return model_sync.sync_upstream_models()
+    except Exception as exc:
+        raise HTTPException(502, str(exc))
+
+
+class ModelToggleIn(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/models/{model_id:path}/toggle")
+def models_toggle(model_id: str, body: ModelToggleIn):
+    mid = (model_id or "").strip()
+    if not mid:
+        raise HTTPException(400, "缺少模型名")
+    cfg_path = os.environ.get("DOUBAO2API_CONFIG", "/data/config.json")
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as exc:
+        raise HTTPException(500, f"读取配置失败: {exc}")
+
+    models_list = list(cfg.get("models") or [])
+    if mid not in models_list:
+        raise HTTPException(404, f"模型不存在: {mid}")
+
+    params = dict(cfg.get("model_params") or {})
+    entry = dict(params.get(mid) or {})
+    entry["enabled"] = bool(body.enabled)
+    params[mid] = entry
+    cfg["model_params"] = params
+
+    # 如果停用的是当前默认模型，自动切换默认模型到首个启用的模型
+    if not body.enabled and cfg.get("default_model") == mid:
+        for cand in models_list:
+            cp = params.get(cand) or {}
+            if cp.get("enabled", True):
+                cfg["default_model"] = cand
+                break
+
+    tmp_path = cfg_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, cfg_path)
+
+    reload_res = core.gw_json("POST", "/admin/reload-models")
+    return {
+        "ok": True,
+        "id": mid,
+        "enabled": bool(body.enabled),
+        "default_model": cfg.get("default_model", ""),
+        "reload": reload_res,
+    }
+
 
 
 class ModelTestIn(BaseModel):
@@ -357,15 +488,37 @@ def enable_pool_account(name: str):
 
 @app.get("/api/logs")
 def logs(limit: int = Query(50, ge=1, le=500)):
+    gw_logs = []
+    try:
+        r = core.gw_json("GET", f"/admin/logs?limit={limit}", timeout=5)
+        if isinstance(r, dict) and isinstance(r.get("logs"), list):
+            gw_logs = r["logs"]
+    except Exception:
+        gw_logs = []
+
+    db_logs = []
     conn = core.db()
     try:
         rows = conn.execute(
             "SELECT ts,model,status,latency_ms,chars,conv,account,error FROM req_logs ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
+        db_logs = [dict(r) for r in rows]
     finally:
         conn.close()
-    return {"logs": [dict(r) for r in rows]}
+
+    if not gw_logs:
+        return {"logs": db_logs[:limit]}
+
+    # 合并历史 SQLite 日志（按时间/模型/会话去重，优先保留带调度账号的网关日志）
+    gw_keys = {(x.get("ts", "")[:16], x.get("model", ""), x.get("conv", "")) for x in gw_logs}
+    merged = list(gw_logs)
+    for item in db_logs:
+        k = (item.get("ts", "")[:16], item.get("model", ""), item.get("conv", ""))
+        if k not in gw_keys:
+            merged.append(item)
+    merged.sort(key=lambda x: x.get("ts", ""), reverse=True)
+    return {"logs": merged[:limit]}
 
 
 @app.get("/api/settings")
@@ -435,13 +588,7 @@ def test_chat(t: TestIn):
                 resp.close()
             except Exception:  # noqa: BLE001
                 pass
-            core.log_request(
-                model=t.model,
-                status=200,
-                latency_ms=int((time.time() - started) * 1000),
-                chars=chars["n"],
-                conv=t.conversation_id,
-            )
+            # 网关已自动记录 /v1/chat/completions 日志（含实际调度账号），此处不再重复写 SQLite
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -449,7 +596,10 @@ def test_chat(t: TestIn):
 # ---------------- 前端 ----------------
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(WEB_DIR, "index.html"))
+    return FileResponse(
+        os.path.join(WEB_DIR, "index.html"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache"},
+    )
 
 
 @app.get("/healthz")
@@ -474,3 +624,78 @@ def v1_on_panel(path: str):
         },
         status_code=404,
     )
+
+
+class ProxyIn(BaseModel):
+    proxy: str = ""
+
+
+@app.get("/api/proxy")
+def get_proxy():
+    p = proxy_util.get_global_proxy()
+    return {"ok": True, "proxy": p, "masked": proxy_util.mask_proxy(p)}
+
+
+@app.post("/api/proxy")
+def set_proxy(req: ProxyIn):
+    try:
+        return proxy_util.set_global_proxy(req.proxy)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, str(exc))
+
+
+@app.post("/api/proxy/test")
+def test_proxy_endpoint(req: ProxyIn):
+    try:
+        return proxy_util.test_proxy(req.proxy)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(502, str(exc))
+
+
+@app.post("/api/accounts/{name}/proxy")
+def update_account_proxy(name: str, req: ProxyIn):
+    try:
+        p = proxy_util.validate_proxy_url(req.proxy)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    conn = core.db()
+    try:
+        cur = conn.execute("UPDATE accounts SET proxy=? WHERE name=?", (p, name))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "账号不存在")
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "proxy": p, "masked": proxy_util.mask_proxy(p), "reload": core.sync_accounts()}
+
+
+class PriorityIn(BaseModel):
+    priority: int = 10
+
+
+class AccountTestIn(BaseModel):
+    model: str = ""
+    prompt: str = "你好"
+
+
+@app.post("/api/accounts/{name}/priority")
+def update_account_priority(name: str, req: PriorityIn):
+    prio = max(1, min(999, int(req.priority)))
+    conn = core.db()
+    try:
+        cur = conn.execute("UPDATE accounts SET priority=? WHERE name=?", (prio, name))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "账号不存在")
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "priority": prio, "reload": core.sync_accounts()}
+
+
+@app.post("/api/accounts/{name}/test")
+def test_single_account(name: str, req: AccountTestIn = AccountTestIn()):
+    return core.gw_json("POST", "/admin/accounts/test", {"name": name, "model": (req.model or "").strip(), "prompt": (req.prompt or "你好").strip()}, timeout=90)

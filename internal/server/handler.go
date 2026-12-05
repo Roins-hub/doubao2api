@@ -46,7 +46,10 @@ type Server struct {
 	stream *http.Client // 对话流：只限制首包响应超时，不截断长回答
 	accs   map[string]config.Account
 
-	mu       sync.Mutex // 保护 accs / fromFile / convs
+	mu          sync.Mutex // 保护 accs / fromFile / convs
+	proxyMu     sync.Mutex // 保护全局/按号代理客户端池
+	proxyHTTP   map[string]*http.Client
+	proxyStream map[string]*http.Client
 	fromFile map[string]bool
 	convs    map[string]convState
 	upAt     time.Time
@@ -80,11 +83,14 @@ func New(cfg *config.Config) *Server {
 	}
 	for _, a := range cfg.Accounts {
 		s.accs[a.Name] = a
-		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name})
+		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name, Priority: a.Priority})
 	}
 	s.loadKeys()
+	s.loadRequestLogs()
 	s.mux.HandleFunc("POST /v1/chat/completions", s.withAuth(s.chatCompletions))
 	s.mux.HandleFunc("POST /v1/messages", s.withAuth(s.anthropicMessages))
+	s.mux.HandleFunc("POST /v1/responses", s.withAuth(s.openaiResponses))
+	s.mux.HandleFunc("POST /responses", s.withAuth(s.openaiResponses))
 	s.mux.HandleFunc("GET /v1/models", s.withAuth(s.models))
 	s.mux.HandleFunc("GET /v1/models/{id}", s.withAuth(s.modelByID))
 	s.loadAccountsFile() // 启动时加载 accounts.json（面板写入的账号）
@@ -95,6 +101,9 @@ func New(cfg *config.Config) *Server {
 	s.mux.HandleFunc("GET /admin/accounts", s.withAuth(s.adminListAccounts))
 	s.mux.HandleFunc("GET /admin/quota", s.withAuth(s.adminQuota))
 	s.mux.HandleFunc("GET /admin/models", s.withAuth(s.adminModels))
+	s.mux.HandleFunc("POST /admin/reload-models", s.withAuth(s.adminReloadModels))
+	s.mux.HandleFunc("GET /admin/proxy", s.withAuth(s.adminProxy))
+	s.mux.HandleFunc("POST /admin/proxy", s.withAuth(s.adminProxy))
 	s.mux.HandleFunc("GET /admin/status", s.withAuth(s.status))
 	s.mux.HandleFunc("POST /admin/checkin", s.withAuth(s.adminCheckin))
 	s.mux.HandleFunc("GET /admin/checkin", s.withAuth(s.adminCheckinStatus))
@@ -102,12 +111,14 @@ func New(cfg *config.Config) *Server {
 	s.mux.HandleFunc("POST /admin/keys", s.withAuth(s.adminCreateKey))
 	s.mux.HandleFunc("DELETE /admin/keys", s.withAuth(s.adminDeleteKey))
 	s.mux.HandleFunc("GET /admin/usage", s.withAuth(s.adminUsage))
+	s.mux.HandleFunc("GET /admin/logs", s.withAuth(s.adminListLogs))
 	s.mux.HandleFunc("POST /admin/reload", s.withAuth(s.adminReload))
 	// MCP server（供豆包「个人 connector」接入；默认仅回环或需 mcp.token）
 	s.mux.HandleFunc("POST /mcp", s.mcpHandler)
 	s.mux.HandleFunc("GET /mcp", s.mcpHandler)
 	s.mux.HandleFunc("POST /admin/cookie", s.withAuth(s.adminSetCookie))
 	s.mux.HandleFunc("POST /admin/accounts/enable", s.withAuth(s.adminEnable))
+	s.mux.HandleFunc("POST /admin/accounts/test", s.withAuth(s.adminTestAccount))
 	s.mux.HandleFunc("DELETE /admin/accounts", s.withAuth(s.adminDelete))
 	s.mux.HandleFunc("POST /admin/accounts/qr", s.withAuth(s.qrStart))
 	s.mux.HandleFunc("GET /admin/accounts/qr", s.withAuth(s.qrPoll))
@@ -343,14 +354,16 @@ func (s *Server) parseModelModifiers(rawModel string) modelModifiers {
 		effort   string
 		thinkTag bool
 	}{
-		{"-thinking", "4", true},
-		{"-think", "4", true},
+		{"-thinking", "5", true},
+		{"-think", "5", true},
 		{"-no-think", "0", false},
 		{"-nothink", "0", false},
-		{"-max", "4", false},
-		{"-high", "3", false},
-		{"-medium", "2", false},
-		{"-low", "1", false},
+		{"-max", "7", false},
+		{"-xhigh", "6", false},
+		{"-high", "5", false},
+		{"-medium", "4", false},
+		{"-low", "3", false},
+		{"-auto", "8", false},
 	}
 	lower := strings.ToLower(m)
 	for _, item := range suffixes {
@@ -377,6 +390,8 @@ type chatDispatchOpts struct {
 	maxTokens    int
 	promptTokens int
 	includeUsage bool
+	tools        []doubao.ToolDef
+	toolChoice   string
 	started      time.Time
 	emit         func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool)
 }
@@ -396,7 +411,7 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return raw, true
 }
 
-func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account) ([]byte, error) {
+func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string) ([]byte, error) {
 	memProfile, winSize := s.cfg.WorkMode.MemoryProfile, s.cfg.WorkMode.TotalWindow
 	if mp, ok := s.modelParamFor(baseModel, modelKey); ok {
 		if mp.MemoryProfile != "" {
@@ -426,6 +441,9 @@ func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, eff
 		UniqueKey:       uk,
 		AgentTools:      s.agentBridgeEnabled(),
 		Flatten:         s.cfg.Upstream.FlattenHistory,
+		Images:          images,
+		Tools:           tools,
+		ToolChoice:      toolChoice,
 	})
 }
 
@@ -453,7 +471,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if effort == "" {
 		effort = mod.effortOverride
 	}
-	effort = effortOr(effort, s.cfg.WorkMode.ReasoningEffort)
+	effort = s.resolveEffortForModel(mod.baseModel, s.cfg.ResolveModel(mod.baseModel), effort)
 
 	s.dispatchChat(w, r, &req, raw, chatDispatchOpts{
 		displayModel: mod.displayModel,
@@ -462,6 +480,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		thinkTag:     mod.thinkTag,
 		promptTokens: estimatePromptTokens(req.Messages),
 		includeUsage: req.StreamOpts != nil && req.StreamOpts.IncludeUsage,
+		tools:        doubao.ConvertOpenAITools(req.Tools),
+		toolChoice:   doubao.ParseToolChoice(req.ToolChoice),
 		started:      started,
 	})
 }
@@ -473,10 +493,27 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 	st := s.getConv(convKey)
 
 	// 先校验请求体合法性，避免参数错误时被吞成 503
-	probeBody, err := s.buildChatBody(req, opt.baseModel, modelKey, opt.effort, "", "probe", config.Account{})
+	probeBody, err := s.buildChatBody(req, opt.baseModel, modelKey, opt.effort, "", "probe", config.Account{}, nil, opt.tools, opt.toolChoice)
 	if err != nil {
 		replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 		return
+	}
+
+	// 若消息中包含图片，先做一次性解码/下载与格式校验（失败直接返 400）
+	allImgRefs := doubao.ExtractImageRefs(req.Messages, false)
+	lastImgRefs := doubao.ExtractImageRefs(req.Messages, true)
+	var allImgInputs, lastImgInputs []doubao.ImageInput
+	if len(allImgRefs) > 0 {
+		allImgInputs, err = doubao.PrepareImageInputs(r.Context(), s.http, allImgRefs)
+		if err != nil {
+			replyErr(w, r, http.StatusBadRequest, err.Error(), "invalid_image", "invalid_request_error")
+			return
+		}
+		if len(lastImgRefs) == len(allImgRefs) {
+			lastImgInputs = allImgInputs
+		} else if len(lastImgRefs) > 0 {
+			lastImgInputs = allImgInputs[len(allImgInputs)-len(lastImgRefs):]
+		}
 	}
 
 	large := s.cfg.Pool.LargeRequestBytes > 0 && len(probeBody) >= s.cfg.Pool.LargeRequestBytes
@@ -485,6 +522,7 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		maxAttempts = 3
 	}
 	tried := map[string]bool{}
+	var triedOrder []string
 	lastMsg := ""
 
 	for i := 0; i < maxAttempts; i++ {
@@ -494,6 +532,7 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		}
 		name := h.Name()
 		tried[name] = true
+		triedOrder = append(triedOrder, name)
 		acct, ok := s.account(name)
 		if !ok {
 			s.pool.NoteAuthFailure(name, "account missing")
@@ -511,7 +550,24 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		uk := newUUID()
 		agentKeyByConv.Store(convKey, uk)
 
-		body, err := s.buildChatBody(req, opt.baseModel, modelKey, opt.effort, convID, uk, acct)
+		var uploadedImgs []doubao.UploadedImage
+		imgsToUpload := allImgInputs
+		if convID != "" {
+			imgsToUpload = lastImgInputs
+		}
+		if len(imgsToUpload) > 0 {
+			uploadedImgs, err = s.uploadImagesForAccount(r.Context(), acct, imgsToUpload)
+			if err != nil {
+				logf("image_upload_error acct=%s err=%v", acct.Name, err)
+				lastMsg = "图片上传失败: " + err.Error()
+				if strings.Contains(err.Error(), "710012001") || strings.Contains(err.Error(), "HTTP 401") || strings.Contains(err.Error(), "HTTP 403") {
+					s.pool.NoteAuthFailure(acct.Name, "image_upload auth error")
+				}
+				continue
+			}
+		}
+
+		body, err := s.buildChatBody(req, opt.baseModel, modelKey, opt.effort, convID, uk, acct, uploadedImgs, opt.tools, opt.toolChoice)
 		if err != nil {
 			replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 			return
@@ -532,6 +588,17 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		if retry {
 			continue
 		}
+		if status != http.StatusOK && status != 0 {
+			s.recordRequestLog(RequestLog{
+				Model:     opt.displayModel,
+				Account:   strings.Join(triedOrder, " → "),
+				Status:    status,
+				LatencyMs: int(time.Since(opt.started) / time.Millisecond),
+				Conv:      formatConvLabel(convKey, r.URL.Path),
+				Endpoint:  r.URL.Path,
+				Error:     lastMsg,
+			})
+		}
 		return
 	}
 
@@ -539,6 +606,15 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		lastMsg = "所有豆包账号均不可用"
 	}
 	logf("failed model=%s tried=%d msg=%s", modelKey, len(tried), lastMsg)
+	s.recordRequestLog(RequestLog{
+		Model:     opt.displayModel,
+		Account:   strings.Join(triedOrder, " → "),
+		Status:    http.StatusServiceUnavailable,
+		LatencyMs: int(time.Since(opt.started) / time.Millisecond),
+		Conv:      formatConvLabel(convKey, r.URL.Path),
+		Endpoint:  r.URL.Path,
+		Error:     lastMsg,
+	})
 	replyErr(w, r, http.StatusServiceUnavailable, lastMsg, "no_available_account", "api_error")
 }
 
@@ -561,8 +637,11 @@ func (s *Server) doUpstreamPost(ctx context.Context, w http.ResponseWriter, r *h
 	hreq.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
 	hreq.Header.Set("Referer", "https://www.doubao.com/")
 	hreq.Header.Set("Cookie", acct.Cookie)
+	if csrf := extractCookieValue(acct.Cookie, "passport_csrf_token"); csrf != "" {
+		hreq.Header.Set("X-Tt-Passport-Csrf-Token", csrf)
+	}
 
-	resp, err := s.stream.Do(hreq)
+	resp, err := s.streamClientFor(acct).Do(hreq)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, 0, false, ""
@@ -607,15 +686,25 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.Cha
 	}
 	defer resp.Body.Close()
 
+	streamBody, quotaMsg := peekStreamForQuota(resp.Body)
+	if quotaMsg != "" {
+		cd := parseQuotaCooldown(quotaMsg, time.Now())
+		s.pool.NoteQuotaExhausted(acct.Name, cd, truncate(quotaMsg, 120))
+		s.pool.UnbindSticky(convKey)
+		s.deleteConv(convKey)
+		logf("quota_exhausted acct=%s cooldown=%s msg=%s", acct.Name, cd.Round(time.Minute), truncate(quotaMsg, 100))
+		return http.StatusTooManyRequests, true, fmt.Sprintf("账号 %s 额度已用完（%s）", acct.Name, truncate(quotaMsg, 80))
+	}
+
 	if opt.emit != nil {
-		code, rt := opt.emit(w, r, resp.Body, convKey, acct)
+		code, rt := opt.emit(w, r, streamBody, convKey, acct)
 		return code, rt, ""
 	}
 	if req.Stream {
-		code, rt := s.streamOut(w, r, resp.Body, convKey, acct.Name, opt)
+		code, rt := s.streamOut(w, r, streamBody, convKey, acct.Name, opt)
 		return code, rt, ""
 	}
-	code, rt := s.wholeOut(w, r, resp.Body, convKey, req, acct.Name, opt)
+	code, rt := s.wholeOut(w, r, streamBody, convKey, req, acct.Name, opt)
 	return code, rt, ""
 }
 
@@ -663,6 +752,9 @@ func (s *sink) OnFinish(endType int, brief string) { s.send(ev{kind: evFinish, e
 func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct string, opt chatDispatchOpts) (int, bool) {
 	hdr := w.Header()
 	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
+	if acct != "" {
+		hdr.Set("X-Doubao-Account", acct)
+	}
 	hdr.Set("Cache-Control", "no-cache")
 	hdr.Set("Connection", "keep-alive")
 	hdr.Set("X-Accel-Buffering", "no")
@@ -686,6 +778,10 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 	wrote := false
 	thinkOpened := false
 	finishReason := "stop"
+	var toolFilter *doubao.ToolStreamFilter
+	if len(opt.tools) > 0 && opt.toolChoice != "none" {
+		toolFilter = doubao.NewToolStreamFilter(opt.tools, "call_")
+	}
 
 	closeThink := func() {
 		if thinkOpened {
@@ -711,7 +807,31 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 		case e, ok := <-sk.ch:
 			if !ok {
 				closeThink()
-				if !wrote && sk.final.Len() == 0 {
+				var toolCalls []doubao.ParsedToolCall
+				if toolFilter != nil {
+					rem, calls := toolFilter.Flush()
+					if rem != "" {
+						wrote = true
+						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": rem}, nil, nil)
+					}
+					toolCalls = calls
+				}
+				if len(toolCalls) > 0 {
+					for idx, tc := range toolCalls {
+						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{
+							"tool_calls": []any{map[string]any{
+								"index": idx,
+								"id":    tc.ID,
+								"type":  "function",
+								"function": map[string]any{
+									"name":      tc.Name,
+									"arguments": string(tc.Arguments),
+								},
+							}},
+						}, nil, nil)
+					}
+					finishReason = "tool_calls"
+				} else if !wrote && sk.final.Len() == 0 {
 					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "(空响应)"}, nil, nil)
 				}
 				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{}, &finishReason, nil)
@@ -728,15 +848,26 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 					fl.Flush()
 				}
 				chars := utf8.RuneCountInString(sk.final.String())
+				if chars == 0 && len(toolCalls) == 0 {
+					s.deleteConv(convKey)
+				}
 				logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
-				s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+				latMs := int(time.Since(opt.started) / time.Millisecond)
+				s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
+				s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: acct, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 				return http.StatusOK, false
 			}
 			switch e.kind {
 			case evText:
-				closeThink()
-				wrote = true
-				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": e.text}, nil, nil)
+				chunk := e.text
+				if toolFilter != nil {
+					chunk = toolFilter.Feed(chunk)
+				}
+				if chunk != "" {
+					closeThink()
+					wrote = true
+					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": chunk}, nil, nil)
+				}
 			case evReason:
 				if opt.thinkTag {
 					if !thinkOpened {
@@ -751,10 +882,16 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
 				if e.brief != "" && !wrote && sk.final.Len() == 0 {
-					closeThink()
-					wrote = true
 					sk.final.WriteString(e.brief)
-					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": e.brief}, nil, nil)
+					chunk := e.brief
+					if toolFilter != nil {
+						chunk = toolFilter.Feed(chunk)
+					}
+					if chunk != "" {
+						closeThink()
+						wrote = true
+						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": chunk}, nil, nil)
+					}
 				}
 			}
 		}
@@ -795,7 +932,30 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 		writeErr(w, http.StatusBadGateway, "上游没有返回内容", "empty_response", "api_error")
 		return http.StatusBadGateway, false
 	}
+	finishReason := "stop"
+	var toolCalls []doubao.ParsedToolCall
+	if len(opt.tools) > 0 && opt.toolChoice != "none" {
+		text, toolCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
+	}
 	msg := map[string]any{"role": "assistant", "content": text}
+	if len(toolCalls) > 0 {
+		finishReason = "tool_calls"
+		if text == "" {
+			msg["content"] = nil
+		}
+		tcs := make([]any, 0, len(toolCalls))
+		for _, tc := range toolCalls {
+			tcs = append(tcs, map[string]any{
+				"id":   tc.ID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      tc.Name,
+					"arguments": string(tc.Arguments),
+				},
+			})
+		}
+		msg["tool_calls"] = tcs
+	}
 	if reasoning != "" {
 		if opt.thinkTag {
 			msg["content"] = "<think>\n" + reasoning + "\n</think>\n\n" + text
@@ -813,7 +973,7 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 		"choices": []any{map[string]any{
 			"index":         0,
 			"message":       msg,
-			"finish_reason": "stop",
+			"finish_reason": finishReason,
 		}},
 		"usage": map[string]any{
 			"prompt_tokens":     opt.promptTokens,
@@ -821,10 +981,15 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 			"total_tokens":      opt.promptTokens + compTok,
 		},
 	}
+	if acct != "" {
+		w.Header().Set("X-Doubao-Account", acct)
+	}
 	writeJSON(w, http.StatusOK, resp)
 	chars := utf8.RuneCountInString(text)
+	latMs := int(time.Since(opt.started) / time.Millisecond)
 	logf("ok acct=%s model=%s stream=false latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
-	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
+	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: acct, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 	return http.StatusOK, false
 }
 
@@ -844,11 +1009,26 @@ func (s *Server) buildURL(acct config.Account) (string, error) {
 	if dev == "" {
 		dev = shortHash(acct.Cookie)
 	}
+	if acct.LocalAppID == "497858" {
+		q.Set("aid", "497858")
+		q.Set("real_aid", "497858")
+		q.Set("web_platform", "browser")
+		q.Set("doubao_device_platform", "web")
+		q.Del("client_platform")
+		q.Del("runtime")
+		q.Del("runtime_version")
+	}
 	q.Set("device_id", dev)
-	q.Set("fp", "verify_"+dev)
+	fp := extractCookieValue(acct.Cookie, "s_v_web_id")
+	if fp == "" {
+		fp = "verify_" + dev
+	}
+	q.Set("fp", fp)
 	q.Set("tea_uuid", dev)
 	if acct.WebID != "" {
 		q.Set("web_id", acct.WebID)
+	} else {
+		q.Set("web_id", dev)
 	}
 	q.Set("web_tab_id", newUUID())
 	u.RawQuery = q.Encode()
@@ -935,6 +1115,12 @@ func (s *Server) setConv(k, conv, section, account string) {
 			}
 		}
 	}
+}
+
+func (s *Server) deleteConv(k string) {
+	s.mu.Lock()
+	delete(s.convs, k)
+	s.mu.Unlock()
 }
 
 // ---------- 输出辅助 ----------
@@ -1056,21 +1242,91 @@ func effortOr(v, def string) string {
 	return def
 }
 
-// normalizeEffort 兼容 OpenAI 风格的 reasoning_effort（none/low/medium/high/max）→ 豆包 "0"–"4"。
+// normalizeEffort 兼容 OpenAI/中文/上游档位 → 豆包工作真实档位码：8=自动 3=低 4=中 5=高 6=极高 7=最高（0=关闭思考）。
 func normalizeEffort(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "":
 		return ""
 	case "none", "off", "disabled", "0":
 		return "0"
-	case "minimal", "low", "1":
-		return "1"
-	case "medium", "2":
-		return "2"
-	case "high", "3":
+	case "auto", "自动", "8":
+		return "8"
+	case "minimal", "low", "低", "1", "3":
 		return "3"
-	case "xhigh", "max", "maximum", "4":
+	case "medium", "中", "2", "4":
 		return "4"
+	case "high", "高", "5":
+		return "5"
+	case "xhigh", "极高", "6":
+		return "6"
+	case "max", "maximum", "最高", "7":
+		return "7"
+	}
+	return ""
+}
+
+func (s *Server) resolveEffortForModel(baseModel, modelKey, requested string) string {
+	fallback := normalizeEffort(s.cfg.WorkMode.ReasoningEffort)
+	if fallback == "" {
+		fallback = "5"
+	}
+	mp, ok := s.modelParamFor(baseModel, modelKey)
+	if !ok || len(mp.ReasoningLevels) == 0 {
+		return effortOr(requested, fallback)
+	}
+	supported := make([]string, 0, len(mp.ReasoningLevels))
+	supportedSet := map[string]bool{}
+	for _, lv := range mp.ReasoningLevels {
+		if code := normalizeEffort(lv); code != "" && !supportedSet[code] {
+			supportedSet[code] = true
+			supported = append(supported, code)
+		}
+	}
+	defCode := normalizeEffort(mp.DefaultEffort)
+	if defCode == "" || (len(supported) > 0 && !supportedSet[defCode]) {
+		if supportedSet[fallback] {
+			defCode = fallback
+		} else if len(supported) > 0 {
+			defCode = supported[0]
+		} else {
+			defCode = fallback
+		}
+	}
+	if requested == "" {
+		return defCode
+	}
+	if requested == "0" || supportedSet[requested] {
+		return requested
+	}
+	if requested == "8" {
+		return defCode
+	}
+	reqInt := int(requested[0] - '0')
+	best := defCode
+	bestDist := 99
+	for _, c := range supported {
+		if c == "8" || len(c) != 1 {
+			continue
+		}
+		ci := int(c[0] - '0')
+		d := ci - reqInt
+		if d < 0 {
+			d = -d
+		}
+		if d < bestDist || (d == bestDist && ci > int(best[0]-'0')) {
+			bestDist = d
+			best = c
+		}
+	}
+	return best
+}
+
+func extractCookieValue(cookie, key string) string {
+	for _, part := range strings.Split(cookie, ";") {
+		part = strings.TrimSpace(part)
+		if k, v, ok := strings.Cut(part, "="); ok && strings.TrimSpace(k) == key {
+			return strings.TrimSpace(v)
+		}
 	}
 	return ""
 }
@@ -1106,9 +1362,11 @@ func (s *Server) adminModels(w http.ResponseWriter, r *http.Request) {
 			"memory_profile": p.MemoryProfile,
 			"context_length": atoiSafe(win),
 			"ratio":          p.Ratio,
-			"display":        firstNonEmpty(p.Display, name),
-			"enabled":        s.modelEnabled(name),
-			"is_default":     name == s.cfg.DefaultModel,
+			"display":          firstNonEmpty(p.Display, name),
+			"reasoning_levels": p.ReasoningLevels,
+			"default_effort":   p.DefaultEffort,
+			"enabled":          s.modelEnabled(name),
+			"is_default":       name == s.cfg.DefaultModel,
 		}
 		out = append(out, item)
 	}
@@ -1131,4 +1389,32 @@ func atoiSafe(s string) int {
 		return 0
 	}
 	return n
+}
+
+func (s *Server) uploadImagesForAccount(ctx context.Context, acct config.Account, imgs []doubao.ImageInput) ([]doubao.UploadedImage, error) {
+	fullURL, err := s.buildURL(acct)
+	if err != nil {
+		return nil, err
+	}
+	u, err := url.Parse(fullURL)
+	if err != nil {
+		return nil, err
+	}
+	opt := doubao.UploadOptions{
+		BaseURL:   u.Scheme + "://" + u.Host,
+		RawQuery:  u.RawQuery,
+		Cookie:    acct.Cookie,
+		CSRFToken: extractCookieValue(acct.Cookie, "passport_csrf_token"),
+		UserAgent: s.cfg.Upstream.UserAgent,
+	}
+	out := make([]doubao.UploadedImage, 0, len(imgs))
+	for _, img := range imgs {
+		cli := s.httpClientFor(acct)
+		up, err := doubao.UploadImage(ctx, cli, cli, opt, img)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, up)
+	}
+	return out, nil
 }

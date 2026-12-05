@@ -32,6 +32,12 @@ type anthropicRequest struct {
 		BudgetTokens int    `json:"budget_tokens"`
 	} `json:"thinking"`
 	Metadata map[string]any `json:"metadata"`
+	Tools    []struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		InputSchema json.RawMessage `json:"input_schema"`
+	} `json:"tools,omitempty"`
+	ToolChoice json.RawMessage `json:"tool_choice,omitempty"`
 }
 
 // maxRunesForTokens 按与 estimateTokens 相同的折算比例（1.7 字符/token）计算最大允许字符数，
@@ -165,15 +171,27 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		msgs = append(msgs, doubao.Msg{Role: "system", Content: b})
 	}
 	for _, m := range areq.Messages {
-		text := extractAnthropicText(m.Content)
-		if text == "" {
+		text, imgs := extractAnthropicParts(m.Content)
+		if text == "" && len(imgs) == 0 {
 			continue
 		}
-		b, _ := json.Marshal(text)
+		if len(imgs) == 0 {
+			b, _ := json.Marshal(text)
+			msgs = append(msgs, doubao.Msg{Role: m.Role, Content: b})
+			continue
+		}
+		parts := make([]any, 0, len(imgs)+1)
+		if text != "" {
+			parts = append(parts, map[string]any{"type": "text", "text": text})
+		}
+		for _, img := range imgs {
+			parts = append(parts, img)
+		}
+		b, _ := json.Marshal(parts)
 		msgs = append(msgs, doubao.Msg{Role: m.Role, Content: b})
 	}
 	if len(msgs) == 0 {
-		writeAnthropicErr(w, http.StatusBadRequest, "缺少可用文本消息")
+		writeAnthropicErr(w, http.StatusBadRequest, "缺少可用消息内容")
 		return
 	}
 
@@ -185,15 +203,15 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		case "enabled":
 			switch {
 			case areq.Thinking.BudgetTokens > 0 && areq.Thinking.BudgetTokens <= 2048:
-				effort = "2"
-			case areq.Thinking.BudgetTokens > 0 && areq.Thinking.BudgetTokens <= 8192:
 				effort = "3"
+			case areq.Thinking.BudgetTokens > 0 && areq.Thinking.BudgetTokens <= 8192:
+				effort = "5"
 			default:
-				effort = "4"
+				effort = "7"
 			}
 		}
 	}
-	effort = effortOr(effort, s.cfg.WorkMode.ReasoningEffort)
+	effort = s.resolveEffortForModel(mod.baseModel, s.cfg.ResolveModel(mod.baseModel), effort)
 
 	creq := doubao.ChatRequest{
 		Model:     mod.displayModel,
@@ -208,12 +226,24 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var aTools []doubao.ToolDef
+	for _, t := range areq.Tools {
+		if strings.TrimSpace(t.Name) != "" {
+			aTools = append(aTools, doubao.ToolDef{
+				Name:        strings.TrimSpace(t.Name),
+				Description: strings.TrimSpace(t.Description),
+				Parameters:  t.InputSchema,
+			})
+		}
+	}
 	opt := chatDispatchOpts{
 		displayModel: mod.displayModel,
 		baseModel:    mod.baseModel,
 		effort:       effort,
 		maxTokens:    areq.MaxTokens,
 		promptTokens: estimatePromptTokens(msgs),
+		tools:        aTools,
+		toolChoice:   doubao.ParseToolChoice(areq.ToolChoice),
 		started:      started,
 	}
 	opt.emit = func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool) {
@@ -228,6 +258,9 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct string, opt chatDispatchOpts) (int, bool) {
 	hdr := w.Header()
 	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
+	if acct != "" {
+		hdr.Set("X-Doubao-Account", acct)
+	}
 	hdr.Set("Cache-Control", "no-cache")
 	hdr.Set("Connection", "keep-alive")
 	hdr.Set("X-Accel-Buffering", "no")
@@ -268,6 +301,10 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 	maxRunes := maxRunesForTokens(opt.maxTokens)
 	usedRunes := 0
 	var emittedText, emittedReason strings.Builder
+	var toolFilter *doubao.ToolStreamFilter
+	if len(opt.tools) > 0 && opt.toolChoice != "none" {
+		toolFilter = doubao.NewToolStreamFilter(opt.tools, "toolu_")
+	}
 	hitMaxTokens := false
 
 	closeBlock := func() {
@@ -335,7 +372,9 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 						"error": map[string]any{"type": "api_error", "message": errMsg},
 					})
 					chars := utf8.RuneCountInString(emittedText.String())
-					s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusBadGateway, int(time.Since(opt.started)/time.Millisecond))
+					latMs := int(time.Since(opt.started) / time.Millisecond)
+					s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusBadGateway, latMs)
+					s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: acct, Status: http.StatusBadGateway, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path, Error: errMsg})
 					return http.StatusBadGateway, false
 				}
 				goto finish
@@ -355,7 +394,11 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 					hitMaxTokens = true
 				}
 			case evText:
-				part, cut := applyBudget(e.text)
+				rawTxt := e.text
+				if toolFilter != nil {
+					rawTxt = toolFilter.Feed(rawTxt)
+				}
+				part, cut := applyBudget(rawTxt)
 				if part != "" {
 					openBlock("text")
 					wrote = true
@@ -373,7 +416,11 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 			case evFinish:
 				sawFinish = true
 				if e.brief != "" && !wrote && emittedText.Len() == 0 {
-					part, cut := applyBudget(e.brief)
+					rawTxt := e.brief
+					if toolFilter != nil {
+						rawTxt = toolFilter.Feed(rawTxt)
+					}
+					part, cut := applyBudget(rawTxt)
 					if part != "" {
 						openBlock("text")
 						wrote = true
@@ -392,7 +439,27 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 	}
 
 finish:
-	if !wrote && emittedText.Len() == 0 && emittedReason.Len() == 0 {
+	var toolCalls []doubao.ParsedToolCall
+	if toolFilter != nil {
+		rem, calls := toolFilter.Flush()
+		if rem != "" {
+			part, cut := applyBudget(rem)
+			if part != "" {
+				openBlock("text")
+				wrote = true
+				emittedText.WriteString(part)
+				writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
+					"type": "content_block_delta", "index": curIdx,
+					"delta": map[string]any{"type": "text_delta", "text": part},
+				})
+			}
+			if cut {
+				hitMaxTokens = true
+			}
+		}
+		toolCalls = calls
+	}
+	if !wrote && len(toolCalls) == 0 && emittedText.Len() == 0 && emittedReason.Len() == 0 {
 		openBlock("text")
 		writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
 			"type": "content_block_delta", "index": curIdx,
@@ -400,8 +467,34 @@ finish:
 		})
 	}
 	closeBlock()
+	for _, tc := range toolCalls {
+		curIdx++
+		writeAnthropicEvent(w, fl, "content_block_start", map[string]any{
+			"type":  "content_block_start",
+			"index": curIdx,
+			"content_block": map[string]any{
+				"type":  "tool_use",
+				"id":    tc.ID,
+				"name":  tc.Name,
+				"input": map[string]any{},
+			},
+		})
+		writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
+			"type":  "content_block_delta",
+			"index": curIdx,
+			"delta": map[string]any{
+				"type":         "input_json_delta",
+				"partial_json": string(tc.Arguments),
+			},
+		})
+		writeAnthropicEvent(w, fl, "content_block_stop", map[string]any{
+			"type": "content_block_stop", "index": curIdx,
+		})
+	}
 	stopReason := "end_turn"
-	if hitMaxTokens {
+	if len(toolCalls) > 0 {
+		stopReason = "tool_use"
+	} else if hitMaxTokens {
 		stopReason = "max_tokens"
 	}
 	outTok := estimateTokens(emittedText.String() + emittedReason.String())
@@ -416,8 +509,13 @@ finish:
 	writeAnthropicEvent(w, fl, "message_stop", map[string]any{"type": "message_stop"})
 
 	chars := utf8.RuneCountInString(emittedText.String())
+	if chars == 0 && len(toolCalls) == 0 {
+		s.deleteConv(convKey)
+	}
 	logf("ok acct=%s model=%s proto=anthropic stream=true stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
-	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+	latMs := int(time.Since(opt.started) / time.Millisecond)
+	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
+	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: acct, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 	return http.StatusOK, false
 }
 
@@ -480,12 +578,31 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		}
 	}
 
-	content := make([]map[string]any, 0, 2)
+	var toolCalls []doubao.ParsedToolCall
+	if len(opt.tools) > 0 && opt.toolChoice != "none" {
+		text, toolCalls = doubao.ExtractToolCalls(text, opt.tools, "toolu_")
+	}
+	content := make([]map[string]any, 0, 2+len(toolCalls))
 	if reasoning != "" {
 		content = append(content, map[string]any{"type": "thinking", "thinking": reasoning})
 	}
 	if text != "" {
 		content = append(content, map[string]any{"type": "text", "text": text})
+	}
+	for _, tc := range toolCalls {
+		var inp map[string]any
+		if json.Unmarshal(tc.Arguments, &inp) != nil || inp == nil {
+			inp = map[string]any{}
+		}
+		content = append(content, map[string]any{
+			"type":  "tool_use",
+			"id":    tc.ID,
+			"name":  tc.Name,
+			"input": inp,
+		})
+	}
+	if len(toolCalls) > 0 {
+		stopReason = "tool_use"
 	}
 	outTok := estimateTokens(text + reasoning)
 	if opt.maxTokens > 0 && outTok > opt.maxTokens {
@@ -506,6 +623,109 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 	})
 	chars := utf8.RuneCountInString(text)
 	logf("ok acct=%s model=%s proto=anthropic stream=false stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
-	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+	latMs := int(time.Since(opt.started) / time.Millisecond)
+	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
+	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: acct, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 	return http.StatusOK, false
+}
+
+func extractAnthropicParts(raw json.RawMessage) (string, []map[string]any) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s, nil
+	}
+	var blocks []struct {
+		Type      string          `json:"type"`
+		Text      string          `json:"text"`
+		ID        string          `json:"id"`
+		Name      string          `json:"name"`
+		Input     json.RawMessage `json:"input"`
+		ToolUseID string          `json:"tool_use_id"`
+		IsError   bool            `json:"is_error"`
+		Content   json.RawMessage `json:"content"`
+		Source    *struct {
+			Type      string `json:"type"`
+			MediaType string `json:"media_type"`
+			Data      string `json:"data"`
+			URL       string `json:"url"`
+		} `json:"source"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return "", nil
+	}
+	var b strings.Builder
+	var imgs []map[string]any
+	for _, blk := range blocks {
+		switch blk.Type {
+		case "text":
+			if blk.Text != "" {
+				if b.Len() > 0 {
+					b.WriteString("\n")
+				}
+				b.WriteString(blk.Text)
+			}
+		case "image":
+			if blk.Source != nil {
+				switch strings.ToLower(strings.TrimSpace(blk.Source.Type)) {
+				case "base64":
+					if strings.TrimSpace(blk.Source.Data) != "" {
+						mt := strings.TrimSpace(blk.Source.MediaType)
+						if mt == "" {
+							mt = "image/png"
+						}
+						imgs = append(imgs, map[string]any{
+							"type": "image",
+							"source": map[string]any{
+								"type":       "base64",
+								"media_type": mt,
+								"data":       blk.Source.Data,
+							},
+						})
+					}
+				case "url":
+					if strings.TrimSpace(blk.Source.URL) != "" {
+						imgs = append(imgs, map[string]any{
+							"type":      "image_url",
+							"image_url": map[string]any{"url": blk.Source.URL},
+						})
+					}
+				}
+			}
+		case "tool_use":
+			if strings.TrimSpace(blk.Name) != "" {
+				if b.Len() > 0 {
+					b.WriteString("\n")
+				}
+				args := strings.TrimSpace(string(blk.Input))
+				if args == "" {
+					args = "{}"
+				}
+				nb, _ := json.Marshal(blk.Name)
+				b.WriteString(doubao.ToolCallOpenTag + `{"name":` + string(nb) + `,"arguments":` + args + `}` + doubao.ToolCallCloseTag)
+			}
+		case "tool_result":
+			t, subImgs := extractAnthropicParts(blk.Content)
+			if t != "" {
+				if b.Len() > 0 {
+					b.WriteString("\n")
+				}
+				hdr := "[工具返回"
+				if blk.ToolUseID != "" {
+					hdr += " id=" + blk.ToolUseID
+				}
+				if blk.IsError {
+					hdr += " error=true"
+				}
+				hdr += "]\n"
+				b.WriteString(hdr + t)
+			}
+			if len(subImgs) > 0 {
+				imgs = append(imgs, subImgs...)
+			}
+		}
+	}
+	return b.String(), imgs
 }

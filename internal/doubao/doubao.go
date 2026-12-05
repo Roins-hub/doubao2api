@@ -214,7 +214,20 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 			}
 		}
 		if hasClientTools {
-			reminder := "[重要执行约束] 严禁调用豆包内置沙箱/本地设备连接/文件/终端/skill 工具（不要尝试连接设备或核查文件状态）；如需执行命令或操作文件，必须且只能直接输出 " + ToolCallOpenTag + `{"name":"...","arguments":{...}}` + ToolCallCloseTag + " 调用 <available_tools> 中的外部工具，否则直接输出纯文本回答。"
+			var names []string
+			for _, td := range o.Tools {
+				if td.Name != "" {
+					names = append(names, td.Name)
+				}
+			}
+			toolHint := ""
+			if len(names) > 0 {
+				if len(names) > 12 {
+					names = append(names[:12], "...")
+				}
+				toolHint = "（可用外部工具：" + strings.Join(names, ", ") + "）"
+			}
+			reminder := "[重要执行约束] 严禁调用豆包自带的 bash/终端/文件/沙箱/skill 工具（那是豆包自己的隔离容器，不是用户的真实服务器或工作区）。如需执行命令或操作文件，必须且只能直接输出 " + ToolCallOpenTag + `{"name":"工具名","arguments":{...}}` + ToolCallCloseTag + " 调用外部工具" + toolHint + "；若无需调工具，请直接输出纯文本回答。"
 			if strings.HasPrefix(o.ToolChoice, "tool:") {
 				reminder = fmt.Sprintf("[强制要求] 严禁调用豆包内置沙箱/文件工具；本轮必须用 %s 调用外部工具 %q。", ToolCallOpenTag, strings.TrimPrefix(o.ToolChoice, "tool:"))
 			}
@@ -290,7 +303,11 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 		"local_device_id":   o.LocalDeviceID,
 		"workspace":         o.Workspace,
 	}
-	initExt["agent_task_param"] = mustJSONString(taskParam)
+	// 仅当显式开启本地 Agent 桥接（o.AgentTools=true）时才下发 runtime_type=2 本地桌面任务参数；
+	// 否则普通 API 模式下下发 deferred-sandbox 会导致豆包误调内置工具时无限重试连接不存在的本地设备而卡死。
+	if o.AgentTools {
+		initExt["agent_task_param"] = mustJSONString(taskParam)
+	}
 	opt["conversation_init_ext"] = initExt
 
 	opt["model_config"] = map[string]any{
@@ -314,68 +331,14 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 	}
 
 	if o.WorkMode {
-		shared := []string{}
-		if o.Workspace != "" {
-			shared = append(shared, o.Workspace)
+		optExt := map[string]any{
+			"use_deep_think":                "10001",
+			"agent_mode":                    "1",
+			"is_finish":                     "1",
+			"conversation_init_option":      `{"need_ack_conversation":true}`,
+			"commerce_credit_config_enable": "0",
 		}
-		clientOpt := map[string]any{
-			"enable_sandbox":    o.EnableSandbox,
-			"os":                "Windows",
-			"shared_folder_path": shared,
-			"agent_workspace": map[string]any{
-				"agent_workspace":   o.Workspace,
-				"local_skill_paths": []string{},
-			},
-			"client_env_id":     uuid(),
-			"sandbox_id":        "deferred-sandbox-" + uuid(),
-			"workspace":         o.Workspace,
-			"sandbox_auth_type": 1,
-			"sandbox_env_id":    uuid(),
-		}
-		gtp := map[string]any{
-			"action":                   0,
-			"thread_local_message_id":  []string{msgID},
-			"client_option":            clientOpt,
-			"runtime_type":             2,
-			"agent_task_param":         taskParam,
-			"agent_task_param_change":  map[string]any{"runtime_changed": false, "device_changed": false, "sandbox_auth_type_changed": false},
-			"need_modify_conversation": false,
-			"task_input_json": mustJSONString(map[string]any{
-				"agents_md":       map[string]any{"files": []any{}, "state": 2},
-				"schema_version":  1,
-				"home_dir":        homeDir(o.Workspace),
-				"project_context": map[string]any{},
-				"localConnectors": []any{},
-			}),
-		}
-		opt["general_task_param"] = gtp
-		opt["ext"] = map[string]any{
-			"general_task_param":               mustJSONString(gtp),
-			"use_deep_think":                   "10001",
-			"agent_mode":                       "1",
-			"is_finish":                        "1",
-			"conversation_init_option":         `{"need_ack_conversation":true}`,
-			"commerce_credit_config_enable":    "0",
-		}
-		// 叠加：顶层 ext（实测字段值必须是字符串，否则上游报 710020202 common invalid param）
-		gtpTop := map[string]any{
-			"action":                 0,
-			"thread_local_message_id": []string{msgID},
-			"client_option":           clientOpt,
-			"runtime_type":            2,
-			"agent_task_param":        taskParam,
-			"server_do_compare":       true,
-			"task_input_json": mustJSONString(map[string]any{
-				"agents_md":       map[string]any{"files": []any{}, "state": 2},
-				"schema_version":  1,
-				"home_dir":        homeDir(o.Workspace),
-				"project_context": map[string]any{},
-				"pwsh_version":    "7.6.4",
-				"localConnectors": localConnectors(o.AgentTools),
-			}),
-		}
-		body["ext"] = map[string]any{
-			"general_task_param":            mustJSONString(gtpTop),
+		topExt := map[string]any{
 			"use_deep_think":                "10001",
 			"agent_mode":                    "1",
 			"collection_id":                 "",
@@ -387,6 +350,64 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 			}),
 			"sub_conv_firstmet_type": "1",
 		}
+		if o.AgentTools {
+			shared := []string{}
+			if o.Workspace != "" {
+				shared = append(shared, o.Workspace)
+			}
+			clientOpt := map[string]any{
+				"enable_sandbox":     o.EnableSandbox,
+				"os":                 "Windows",
+				"shared_folder_path": shared,
+				"agent_workspace": map[string]any{
+					"agent_workspace":   o.Workspace,
+					"local_skill_paths": []string{},
+				},
+				"client_env_id":     uuid(),
+				"sandbox_id":        "deferred-sandbox-" + uuid(),
+				"workspace":         o.Workspace,
+				"sandbox_auth_type": 1,
+				"sandbox_env_id":    uuid(),
+			}
+			gtp := map[string]any{
+				"action":                   0,
+				"thread_local_message_id":  []string{msgID},
+				"client_option":            clientOpt,
+				"runtime_type":             2,
+				"agent_task_param":         taskParam,
+				"agent_task_param_change":  map[string]any{"runtime_changed": false, "device_changed": false, "sandbox_auth_type_changed": false},
+				"need_modify_conversation": false,
+				"task_input_json": mustJSONString(map[string]any{
+					"agents_md":       map[string]any{"files": []any{}, "state": 2},
+					"schema_version":  1,
+					"home_dir":        homeDir(o.Workspace),
+					"project_context": map[string]any{},
+					"localConnectors": []any{},
+				}),
+			}
+			opt["general_task_param"] = gtp
+			optExt["general_task_param"] = mustJSONString(gtp)
+			// 叠加：顶层 ext（实测字段值必须是字符串，否则上游报 710020202 common invalid param）
+			gtpTop := map[string]any{
+				"action":                  0,
+				"thread_local_message_id": []string{msgID},
+				"client_option":           clientOpt,
+				"runtime_type":            2,
+				"agent_task_param":        taskParam,
+				"server_do_compare":       true,
+				"task_input_json": mustJSONString(map[string]any{
+					"agents_md":       map[string]any{"files": []any{}, "state": 2},
+					"schema_version":  1,
+					"home_dir":        homeDir(o.Workspace),
+					"project_context": map[string]any{},
+					"pwsh_version":    "7.6.4",
+					"localConnectors": localConnectors(o.AgentTools),
+				}),
+			}
+			topExt["general_task_param"] = mustJSONString(gtpTop)
+		}
+		opt["ext"] = optExt
+		body["ext"] = topExt
 	}
 
 	// 补齐真实客户端首轮会带的缺省字段（缺了不影响文本，但 agent 循环可能要求）
@@ -448,6 +469,20 @@ func Pump(r io.Reader, sink Sink) error {
 	var event string
 	var data []string
 	sawChunkDelta := false
+	lastReason := ""
+
+	emitReason := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" || t == lastReason {
+			return
+		}
+		if lastReason != "" {
+			sink.OnReasoning("\n" + t)
+		} else {
+			sink.OnReasoning(t)
+		}
+		lastReason = t
+	}
 
 	dispatch := func() error {
 		if event == "" && len(data) == 0 {
@@ -509,12 +544,12 @@ func Pump(r io.Reader, sink Sink) error {
 								t = b.Content.ThinkingBlock.FinishTitle
 							}
 							if t != "" {
-								sink.OnReasoning(t)
+								emitReason(t)
 							}
 						}
 					case 10019:
 						if b.Content.FileOperationBlock != nil && b.Content.FileOperationBlock.Header != nil && b.Content.FileOperationBlock.Header.Summary != "" {
-							sink.OnReasoning("[" + b.Content.FileOperationBlock.Header.Summary + "]")
+							emitReason("[" + b.Content.FileOperationBlock.Header.Summary + "]")
 						}
 					}
 				}

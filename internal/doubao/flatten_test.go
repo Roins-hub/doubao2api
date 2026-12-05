@@ -90,3 +90,78 @@ func TestBuildBodyFlattenDropsOldestTurnsWhenExceedingBudget(t *testing.T) {
 		t.Fatalf("expected oldest turns to be folded when exceeding budget")
 	}
 }
+
+func TestBuildBodyOmitsLocalSandboxParamsWhenAgentToolsDisabled(t *testing.T) {
+	req := &ChatRequest{
+		Model:    "minimax-m4",
+		Messages: []Msg{{Role: "user", Content: json.RawMessage(`"检查端口"`)}},
+	}
+
+	// AgentTools=false（常规 API 模式）：绝不下发 runtime_type=2 / deferred-sandbox / general_task_param
+	rawOff, err := BuildBody(req, "person-minimax-m4", BuildOptions{
+		WorkMode:   true,
+		AgentTools: false,
+		Tools: []ToolDef{{
+			Name:       "workspace_shell",
+			Parameters: json.RawMessage(`{"type":"object"}`),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("BuildBody(AgentTools=false) error: %v", err)
+	}
+	sOff := string(rawOff)
+	for _, forbidden := range []string{"general_task_param", "agent_task_param", "deferred-sandbox"} {
+		if strings.Contains(sOff, forbidden) {
+			t.Fatalf("expected %q omitted when AgentTools=false, got: %s", forbidden, sOff)
+		}
+	}
+	if !strings.Contains(sOff, "可用外部工具：workspace_shell") {
+		t.Fatalf("expected trailing external tool hint when tools present")
+	}
+
+	// AgentTools=true（开启 agent_bridge）：保留本地桥接所需字段
+	rawOn, err := BuildBody(req, "person-minimax-m4", BuildOptions{
+		WorkMode:   true,
+		AgentTools: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildBody(AgentTools=true) error: %v", err)
+	}
+	sOn := string(rawOn)
+	for _, want := range []string{"general_task_param", "agent_task_param", "localConnectors"} {
+		if !strings.Contains(sOn, want) {
+			t.Fatalf("expected %q present when AgentTools=true", want)
+		}
+	}
+}
+
+type reasonCollector struct{ parts []string }
+
+func (r *reasonCollector) OnText(string)                   {}
+func (r *reasonCollector) OnReasoning(s string)            { r.parts = append(r.parts, s) }
+func (r *reasonCollector) OnConversation(string, string)   {}
+func (r *reasonCollector) OnFinish(int, string)            {}
+
+func TestPumpDeduplicatesRepeatedReasoningTitles(t *testing.T) {
+	sse := strings.Join([]string{
+		"event: STREAM_CHUNK",
+		`data: {"patch_op":[{"patch_value":{"content_block":[{"block_type":10040,"content":{"thinking_block":{"streaming_title":"分析部署方案"}}}]}}]}`,
+		"",
+		"event: STREAM_CHUNK",
+		`data: {"patch_op":[{"patch_value":{"content_block":[{"block_type":10040,"content":{"thinking_block":{"finish_title":"分析部署方案"}}}]}}]}`,
+		"",
+		"event: STREAM_CHUNK",
+		`data: {"patch_op":[{"patch_value":{"content_block":[{"block_type":10019,"content":{"file_operation_block":{"header":{"summary":"继续处理任务中"}}}}]}}]}`,
+		"",
+		"event: STREAM_CHUNK",
+		`data: {"patch_op":[{"patch_value":{"content_block":[{"block_type":10019,"content":{"file_operation_block":{"header":{"summary":"继续处理任务中"}}}}]}}]}`,
+		"",
+	}, "\n") + "\n"
+	col := &reasonCollector{}
+	_ = Pump(strings.NewReader(sse), col)
+	got := strings.Join(col.parts, "")
+	want := "分析部署方案\n[继续处理任务中]"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

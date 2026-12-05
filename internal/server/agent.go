@@ -619,7 +619,7 @@ finish:
 		logf("agent_tool_call name=%s id=%s conv=%s", pc.Name, pc.ToolCallID, convKey)
 		latMs := int(time.Since(opt.started) / time.Millisecond)
 		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, latMs)
-		s.recordRequestLog(RequestLog{Model: model, Account: acct.Name, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+		s.recordRequestLog(RequestLog{Model: model, Account: accountLogFor(r.Context(), acct.Name), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 		return http.StatusOK, false, ""
 	}
 
@@ -643,7 +643,7 @@ finish:
 	logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct.Name, model, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, latMs)
-	s.recordRequestLog(RequestLog{Model: model, Account: acct.Name, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	s.recordRequestLog(RequestLog{Model: model, Account: accountLogFor(r.Context(), acct.Name), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 	return http.StatusOK, false, ""
 }
 

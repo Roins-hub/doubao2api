@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -98,5 +100,116 @@ func TestQuotaExhaustedAutoCooldownAndFailover(t *testing.T) {
 	}
 	if !foundCooling {
 		t.Fatalf("expected acc-1 to be cooling with quota reason, stats=%+v", srv.pool.Stats())
+	}
+}
+
+func TestTransient502CompactRetryAndFailoverLogs(t *testing.T) {
+	var mu sync.Mutex
+	acc2BodyLens := []int{}
+	acc2Calls := 0
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		cookie := r.Header.Get("Cookie")
+		if strings.Contains(cookie, "acc1_cookie") {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			b, _ := json.Marshal(map[string]string{"text": "近 7 天免费额度已用完，预计12月12日 20:05 恢复。"})
+			_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
+			_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+			return
+		}
+		mu.Lock()
+		acc2Calls++
+		callNo := acc2Calls
+		acc2BodyLens = append(acc2BodyLens, len(raw))
+		mu.Unlock()
+		if callNo == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html><title>502 Bad Gateway</title><center>openresty</center></html>"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		b, _ := json.Marshal(map[string]string{"text": "重试降级后成功回复"})
+		_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+	}))
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("DOUBAO2API_REQLOGS", filepath.Join(tmp, "request_logs.jsonl"))
+	t.Setenv("DOUBAO2API_KEYS", filepath.Join(tmp, "keys.json"))
+	t.Setenv("DOUBAO2API_USAGE", filepath.Join(tmp, "usage.jsonl"))
+	t.Setenv("DOUBAO2API_ACCOUNTS", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("DOUBAO2API_ADMIN_TOKEN", "tok-test")
+
+	f := false
+	cfg := &config.Config{
+		APIKeys:      []string{"tok-test"},
+		DefaultModel: "minimax-m4",
+		Models:       []string{"minimax-m4"},
+		Accounts: []config.Account{
+			{Name: "acc-1", Cookie: "sessionid=acc1_cookie", DeviceID: "111", Priority: 1},
+			{Name: "acc-2", Cookie: "sessionid=acc2_cookie", DeviceID: "222", Priority: 10},
+		},
+	}
+	cfg.WorkMode.Enabled = true
+	cfg.AgentBridge.Enabled = &f
+	cfg.Upstream.ChatURL = upstream.URL
+	cfg.Upstream.TimeoutSeconds = 10
+	cfg.Upstream.HeartbeatSeconds = 30
+	cfg.Upstream.FlattenHistory = true
+	cfg.Pool.Deterministic = true
+	cfg.Pool.OverloadCooldown = "15s"
+
+	srv := New(cfg)
+	srv.transientRetryDelay = 10 * time.Millisecond
+
+	// 构造含超长多轮历史（超过 15,000 字符）的 /v1/responses 请求
+	var inputMsgs []map[string]any
+	for i := 0; i < 8; i++ {
+		inputMsgs = append(inputMsgs,
+			map[string]any{"role": "user", "content": "历史问题 " + strings.Repeat("甲乙丙丁", 200)},
+			map[string]any{"role": "assistant", "content": "历史超长回复 " + strings.Repeat("<div>code</div>", 260)},
+		)
+	}
+	inputMsgs = append(inputMsgs, map[string]any{"role": "user", "content": "请继续总结"})
+	reqBytes, _ := json.Marshal(map[string]any{
+		"model":  "minimax-m4",
+		"stream": true,
+		"input":  inputMsgs,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(reqBytes))
+	req.Header.Set("Authorization", "Bearer tok-test")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 after quota failover + 502 compact retry, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "重试降级后成功回复") {
+		t.Fatalf("expected retry reply, got: %s", w.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if acc2Calls != 2 || len(acc2BodyLens) != 2 {
+		t.Fatalf("expected acc-2 to be called twice (initial + compact retry), got %d", acc2Calls)
+	}
+	if acc2BodyLens[1] >= acc2BodyLens[0] {
+		t.Fatalf("expected compact retry body (%d bytes) to be smaller than initial body (%d bytes)", acc2BodyLens[1], acc2BodyLens[0])
+	}
+
+	// 验证请求日志里记录了完整的切号与重试原因链
+	reqLogReq := httptest.NewRequest(http.MethodGet, "/admin/logs?limit=5", nil)
+	reqLogReq.RemoteAddr = "127.0.0.1:12345"
+	wLog := httptest.NewRecorder()
+	srv.ServeHTTP(wLog, reqLogReq)
+	logResp := wLog.Body.String()
+	wantChain := "acc-1(额度用完) → acc-2(502) → acc-2(重试)"
+	if !strings.Contains(logResp, wantChain) {
+		t.Fatalf("expected request log account chain %q, got: %s", wantChain, logResp)
 	}
 }

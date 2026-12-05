@@ -46,13 +46,37 @@ type Server struct {
 	stream *http.Client // 对话流：只限制首包响应超时，不截断长回答
 	accs   map[string]config.Account
 
-	mu          sync.Mutex // 保护 accs / fromFile / convs
-	proxyMu     sync.Mutex // 保护全局/按号代理客户端池
-	proxyHTTP   map[string]*http.Client
-	proxyStream map[string]*http.Client
-	fromFile map[string]bool
-	convs    map[string]convState
-	upAt     time.Time
+	mu                  sync.Mutex // 保护 accs / fromFile / convs
+	proxyMu             sync.Mutex // 保护全局/按号代理客户端池
+	proxyHTTP           map[string]*http.Client
+	proxyStream         map[string]*http.Client
+	fromFile            map[string]bool
+	convs               map[string]convState
+	upAt                time.Time
+	transientRetryDelay time.Duration // 单号偶发 5xx 退避重试延迟，<=0 默认 1.5s
+}
+
+type ctxAccountLogKey struct{}
+
+func withAccountLog(r *http.Request, label string) *http.Request {
+	if label == "" {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), ctxAccountLogKey{}, label))
+}
+
+func accountLogFor(ctx context.Context, fallback string) string {
+	if v, ok := ctx.Value(ctxAccountLogKey{}).(string); ok && v != "" {
+		return v
+	}
+	return fallback
+}
+
+func (s *Server) getTransientRetryDelay() time.Duration {
+	if s.transientRetryDelay > 0 {
+		return s.transientRetryDelay
+	}
+	return 1500 * time.Millisecond
 }
 
 func newTransport() *http.Transport {
@@ -412,6 +436,10 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 }
 
 func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string) ([]byte, error) {
+	return s.buildChatBodyWithBudget(req, baseModel, modelKey, effort, convID, uk, acct, images, tools, toolChoice, 0)
+}
+
+func (s *Server) buildChatBodyWithBudget(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string, maxHistoryRunes int) ([]byte, error) {
 	memProfile, winSize := s.cfg.WorkMode.MemoryProfile, s.cfg.WorkMode.TotalWindow
 	if mp, ok := s.modelParamFor(baseModel, modelKey); ok {
 		if mp.MemoryProfile != "" {
@@ -441,10 +469,46 @@ func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, eff
 		UniqueKey:       uk,
 		AgentTools:      s.agentBridgeEnabled(),
 		Flatten:         s.cfg.Upstream.FlattenHistory,
+		MaxHistoryRunes: maxHistoryRunes,
 		Images:          images,
 		Tools:           tools,
 		ToolChoice:      toolChoice,
 	})
+}
+
+func formatAttemptReason(status int, errMsg string) string {
+	switch {
+	case strings.Contains(errMsg, "额度已用完"):
+		return "额度用完"
+	case strings.Contains(errMsg, "鉴权失败") || status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return "鉴权失效"
+	case strings.Contains(errMsg, "限流") || status == http.StatusTooManyRequests:
+		return "限流429"
+	case strings.Contains(errMsg, "HTTP 502"):
+		return "502"
+	case strings.Contains(errMsg, "HTTP 503"):
+		return "503"
+	case strings.Contains(errMsg, "HTTP 504"):
+		return "504"
+	case strings.Contains(errMsg, "HTTP 500"):
+		return "500"
+	case strings.Contains(errMsg, "上游连接失败"):
+		return "网络异常"
+	case strings.Contains(errMsg, "图片上传失败"):
+		return "图片上传失败"
+	case strings.Contains(errMsg, "empty_response") || strings.Contains(errMsg, "没有返回内容"):
+		return "空响应"
+	case errMsg != "":
+		return "异常"
+	default:
+		return ""
+	}
+}
+
+func isTransient5xx(errMsg string) bool {
+	return strings.Contains(errMsg, "HTTP 502") ||
+		strings.Contains(errMsg, "HTTP 503") ||
+		strings.Contains(errMsg, "HTTP 504")
 }
 
 // chatCompletions 主入口。
@@ -524,21 +588,58 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 	tried := map[string]bool{}
 	var triedOrder []string
 	lastMsg := ""
+	maxHistoryRunes := doubao.DefaultMaxHistoryRunes
+	lastTransientAcct := ""
+	retriedSameAcct := false
 
-	for i := 0; i < maxAttempts; i++ {
-		h := s.pickKey(convKey, st.Account, large, tried)
-		if h == nil {
-			break
+	for i := 0; i < maxAttempts+1; i++ {
+		var name string
+		sameAcctRetry := false
+		if i < maxAttempts {
+			h := s.pickKey(convKey, st.Account, large, tried)
+			if h != nil {
+				name = h.Name()
+			}
 		}
-		name := h.Name()
+		// 若全池已无其他可用账号，且上一次失败是偶发上游 502/503/504，
+		// 退避短暂等待并收紧历史预算后对同一账号再兜底重试 1 次。
+		if name == "" {
+			if !retriedSameAcct && lastTransientAcct != "" {
+				retriedSameAcct = true
+				sameAcctRetry = true
+				name = lastTransientAcct
+				if maxHistoryRunes > doubao.CompactRetryHistoryRunes {
+					maxHistoryRunes = doubao.CompactRetryHistoryRunes
+				}
+				delay := s.getTransientRetryDelay()
+				logf("transient_5xx_retry acct=%s delay=%s max_history=%d", name, delay, maxHistoryRunes)
+				timer := time.NewTimer(delay)
+				select {
+				case <-r.Context().Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			} else {
+				break
+			}
+		}
+
 		tried[name] = true
-		triedOrder = append(triedOrder, name)
+		entryLabel := name
+		if sameAcctRetry {
+			entryLabel = name + "(重试)"
+		}
+		triedOrder = append(triedOrder, entryLabel)
+		entryIdx := len(triedOrder) - 1
+
 		acct, ok := s.account(name)
 		if !ok {
+			triedOrder[entryIdx] = name + "(缺失)"
 			s.pool.NoteAuthFailure(name, "account missing")
 			continue
 		}
-		if large {
+		if large && !sameAcctRetry {
 			s.pool.NoteLarge(name)
 		}
 
@@ -560,6 +661,7 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 			if err != nil {
 				logf("image_upload_error acct=%s err=%v", acct.Name, err)
 				lastMsg = "图片上传失败: " + err.Error()
+				triedOrder[entryIdx] = name + "(图片上传失败)"
 				if strings.Contains(err.Error(), "710012001") || strings.Contains(err.Error(), "HTTP 401") || strings.Contains(err.Error(), "HTTP 403") {
 					s.pool.NoteAuthFailure(acct.Name, "image_upload auth error")
 				}
@@ -567,14 +669,15 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 			}
 		}
 
-		body, err := s.buildChatBody(req, opt.baseModel, modelKey, opt.effort, convID, uk, acct, uploadedImgs, opt.tools, opt.toolChoice)
+		body, err := s.buildChatBodyWithBudget(req, opt.baseModel, modelKey, opt.effort, convID, uk, acct, uploadedImgs, opt.tools, opt.toolChoice, maxHistoryRunes)
 		if err != nil {
 			replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 			return
 		}
 
+		reqWithLog := withAccountLog(r, strings.Join(triedOrder, " → "))
 		s.pool.Acquire(name)
-		status, retry, errMsg := s.forward(w, r, req, body, acct, convKey, uk, opt)
+		status, retry, errMsg := s.forward(w, reqWithLog, req, body, acct, convKey, uk, opt)
 		s.pool.Release(name)
 
 		if errMsg != "" {
@@ -585,7 +688,20 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 			s.pool.BindSticky(convKey, name)
 			return
 		}
+		if reason := formatAttemptReason(status, errMsg); reason != "" {
+			if sameAcctRetry {
+				triedOrder[entryIdx] = name + "(重试:" + reason + ")"
+			} else {
+				triedOrder[entryIdx] = name + "(" + reason + ")"
+			}
+		}
 		if retry {
+			if isTransient5xx(errMsg) {
+				lastTransientAcct = name
+				if convID == "" && maxHistoryRunes > doubao.CompactRetryHistoryRunes {
+					maxHistoryRunes = doubao.CompactRetryHistoryRunes
+				}
+			}
 			continue
 		}
 		if status != http.StatusOK && status != 0 {
@@ -855,7 +971,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 				logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
 				latMs := int(time.Since(opt.started) / time.Millisecond)
 				s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
-				s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: acct, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+				s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 				return http.StatusOK, false
 			}
 			switch e.kind {
@@ -993,7 +1109,7 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	logf("ok acct=%s model=%s stream=false latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
-	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: acct, Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
 	return http.StatusOK, false
 }
 

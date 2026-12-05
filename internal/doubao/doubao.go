@@ -17,6 +17,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------- 对外请求 ----------
@@ -89,12 +90,20 @@ type BuildOptions struct {
 	LocalDeviceID   string
 	WorkMode        bool
 
-	ConversationID string          // 已有会话则带上
-	Flatten        bool            // 首轮把历史拼成一段
-	Images         []UploadedImage // 已上传注册到豆包的图片附件
-	Tools          []ToolDef       // 客户端声明的工具/MCP 清单
-	ToolChoice     string          // auto / none / required / tool:<name>
+	ConversationID  string          // 已有会话则带上
+	Flatten         bool            // 首轮把历史拼成一段
+	MaxHistoryRunes int             // 首轮/换号压平历史的最大字符预算（<=0 使用默认 DefaultMaxHistoryRunes）
+	Images          []UploadedImage // 已上传注册到豆包的图片附件
+	Tools           []ToolDef       // 客户端声明的工具/MCP 清单
+	ToolChoice      string          // auto / none / required / tool:<name>
 }
+
+const (
+	// DefaultMaxHistoryRunes 首轮或跨账号切换压平历史时的默认字符预算，避免超长首轮输入触发上游 OpenResty 502。
+	DefaultMaxHistoryRunes = 24000
+	// CompactRetryHistoryRunes 遭遇上游 502/504 降级重试时收紧的历史字符预算。
+	CompactRetryHistoryRunes = 10000
+)
 
 // BuildBody 构造 /chat/completion 的请求体。
 func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error) {
@@ -179,35 +188,13 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 
 	text := lastUser
 	if o.ConversationID == "" && o.Flatten {
-		// 首轮：把历史与 system 提示压成一段，避免丢上下文
-		var b strings.Builder
-		for i := 0; i < lastTurnStart; i++ {
-			m := req.Messages[i]
-			t := formatMsgBody(m)
-			if t == "" {
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(m.Role)) {
-			case "system", "developer":
-				b.WriteString("系统指令：")
-			case "user":
-				b.WriteString("用户：")
-			case "assistant":
-				b.WriteString("助手：")
-			case "tool":
-				b.WriteString("工具返回")
-				if m.Name != "" {
-					b.WriteString("(" + m.Name + ")")
-				}
-				b.WriteString("：")
-			default:
-				b.WriteString(m.Role + "：")
-			}
-			b.WriteString(t)
-			b.WriteString("\n")
+		// 首轮或换号：把历史与 system 提示压成一段，并做单条超长摘要与总预算控制，避免超长输入触发上游 502
+		maxHist := o.MaxHistoryRunes
+		if maxHist <= 0 {
+			maxHist = DefaultMaxHistoryRunes
 		}
-		if b.Len() > 0 {
-			text = b.String() + "用户：" + lastUser
+		if hist := flattenHistory(req.Messages, lastTurnStart, maxHist, formatMsgBody); hist != "" {
+			text = hist + "用户：" + lastUser
 		}
 	}
 
@@ -741,4 +728,116 @@ func buildContentBlocks(textBlock map[string]any, images []UploadedImage) []any 
 		},
 	}
 	return []any{attBlock, textBlock}
+}
+
+// clipHeadTail 对超长单条历史内容保留头尾摘要，避免单条旧工具输出或长代码撑爆首轮请求体。
+func clipHeadTail(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	rs := []rune(s)
+	if len(rs) <= maxRunes {
+		return s
+	}
+	if maxRunes < 80 {
+		return string(rs[:maxRunes]) + "..."
+	}
+	head := (maxRunes * 6) / 10
+	tail := maxRunes - head
+	omitted := len(rs) - head - tail
+	if omitted <= 0 {
+		return s
+	}
+	return string(rs[:head]) + fmt.Sprintf("\n...[已省略 %d 字符]...\n", omitted) + string(rs[len(rs)-tail:])
+}
+
+// flattenHistory 在首轮或跨号新建会话时压平历史消息：
+// 1. system/developer 提示完整保留；
+// 2. 历史中的超长 tool / assistant / user 内容按角色做头尾摘要；
+// 3. 当总历史超出 maxRunes 时，优先保留最近轮次并折叠更早消息。
+func flattenHistory(msgs []Msg, lastTurnStart, maxRunes int, formatMsgBody func(Msg) string) string {
+	if lastTurnStart <= 0 {
+		return ""
+	}
+	if maxRunes <= 0 {
+		maxRunes = DefaultMaxHistoryRunes
+	}
+	toolCap, asstCap, userCap := 2000, 3000, 4000
+	if maxRunes <= 12000 {
+		toolCap, asstCap, userCap = 1000, 1500, 2000
+	}
+
+	var sysLines []string
+	var turnLines []string
+	sysRunes := 0
+
+	for i := 0; i < lastTurnStart; i++ {
+		m := msgs[i]
+		t := formatMsgBody(m)
+		if t == "" {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		switch role {
+		case "system", "developer":
+			line := "系统指令：" + t + "\n"
+			sysLines = append(sysLines, line)
+			sysRunes += utf8.RuneCountInString(line)
+		case "user":
+			turnLines = append(turnLines, "用户："+clipHeadTail(t, userCap)+"\n")
+		case "assistant":
+			turnLines = append(turnLines, "助手："+clipHeadTail(t, asstCap)+"\n")
+		case "tool":
+			prefix := "工具返回"
+			if m.Name != "" {
+				prefix += "(" + m.Name + ")"
+			}
+			turnLines = append(turnLines, prefix+"："+clipHeadTail(t, toolCap)+"\n")
+		default:
+			turnLines = append(turnLines, m.Role+"："+clipHeadTail(t, userCap)+"\n")
+		}
+	}
+
+	if len(sysLines) == 0 && len(turnLines) == 0 {
+		return ""
+	}
+
+	turnBudget := maxRunes - sysRunes
+	if turnBudget < 2000 {
+		turnBudget = 2000
+	}
+
+	var keptRev []string
+	used := 0
+	for i := len(turnLines) - 1; i >= 0; i-- {
+		line := turnLines[i]
+		n := utf8.RuneCountInString(line)
+		if len(keptRev) == 0 {
+			if n > turnBudget {
+				line = clipHeadTail(strings.TrimSuffix(line, "\n"), turnBudget) + "\n"
+				n = utf8.RuneCountInString(line)
+			}
+			keptRev = append(keptRev, line)
+			used += n
+			continue
+		}
+		if used+n > turnBudget {
+			break
+		}
+		keptRev = append(keptRev, line)
+		used += n
+	}
+
+	dropped := len(turnLines) - len(keptRev)
+	var b strings.Builder
+	for _, s := range sysLines {
+		b.WriteString(s)
+	}
+	if dropped > 0 {
+		b.WriteString(fmt.Sprintf("[已省略更早的 %d 条历史消息]\n", dropped))
+	}
+	for i := len(keptRev) - 1; i >= 0; i-- {
+		b.WriteString(keptRev[i])
+	}
+	return b.String()
 }

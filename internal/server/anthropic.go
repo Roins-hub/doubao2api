@@ -297,6 +297,7 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 	curType := ""
 	curIdx := -1
 	wrote := false
+	sawRawText := false
 	sawFinish := false
 	maxRunes := maxRunesForTokens(opt.maxTokens)
 	usedRunes := 0
@@ -394,6 +395,9 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 					hitMaxTokens = true
 				}
 			case evText:
+				if e.text != "" {
+					sawRawText = true
+				}
 				rawTxt := e.text
 				if toolFilter != nil {
 					rawTxt = toolFilter.Feed(rawTxt)
@@ -415,7 +419,7 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
 				sawFinish = true
-				if e.brief != "" && !wrote && emittedText.Len() == 0 {
+				if e.brief != "" && !wrote && !sawRawText && emittedText.Len() == 0 {
 					rawTxt := e.brief
 					if toolFilter != nil {
 						rawTxt = toolFilter.Feed(rawTxt)

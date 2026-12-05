@@ -776,6 +776,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 	defer ticker.Stop()
 
 	wrote := false
+	sawRawText := false
 	thinkOpened := false
 	finishReason := "stop"
 	var toolFilter *doubao.ToolStreamFilter
@@ -859,6 +860,9 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 			}
 			switch e.kind {
 			case evText:
+				if e.text != "" {
+					sawRawText = true
+				}
 				chunk := e.text
 				if toolFilter != nil {
 					chunk = toolFilter.Feed(chunk)
@@ -881,7 +885,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 			case evConv:
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
-				if e.brief != "" && !wrote && sk.final.Len() == 0 {
+				if e.brief != "" && !wrote && !sawRawText {
 					sk.final.WriteString(e.brief)
 					chunk := e.brief
 					if toolFilter != nil {

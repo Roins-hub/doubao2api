@@ -13,6 +13,10 @@ import (
 )
 
 func newMockToolServer(t *testing.T, mockReply string) *Server {
+	return newMockToolServerWithBrief(t, mockReply, "")
+}
+
+func newMockToolServerWithBrief(t *testing.T, mockReply, brief string) *Server {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -28,7 +32,11 @@ func newMockToolServer(t *testing.T, mockReply string) *Server {
 			b, _ := json.Marshal(map[string]string{"text": string(runes[i:end])})
 			_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
 		}
-		_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"\"}}\n\n"))
+		endPayload, _ := json.Marshal(map[string]any{
+			"end_type":        1,
+			"msg_finish_attr": map[string]string{"brief": brief},
+		})
+		_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: " + string(endPayload) + "\n\n"))
 	}))
 	t.Cleanup(upstream.Close)
 
@@ -113,5 +121,63 @@ func TestToolBridgeOpenAIAnthropicResponses(t *testing.T) {
 	}
 	if strings.Contains(rsResp, `<doubao_tool_call>`) {
 		t.Fatalf("responses leaked raw tag: %s", rsResp)
+	}
+}
+
+func TestToolBridgePureToolCallDoesNotLeakBrief(t *testing.T) {
+	mockOut := `<doubao_tool_call>{"name": "workspace_shell", "arguments": {"command": "ls -la /root/ && find /root -maxdepth 3 -name '*.html'"}}</doubao_tool_call>`
+	// 模拟豆包 SSE_REPLY_END 下发的自动截断且剥离了标签的 brief 摘要
+	leakedBrief := `{"name": "workspace_shell", "arguments": {"command": "ls -la /root/ && find /root -maxdepth 3 -name`
+	srv := newMockToolServerWithBrief(t, mockOut, leakedBrief)
+
+	// 1. Responses streaming
+	rsBody := `{"model":"minimax-m4","stream":true,"input":"查看文件","tools":[{"type":"function","name":"workspace_shell","description":"Run shell","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewBufferString(rsBody))
+	req.Header.Set("Authorization", "Bearer tok-test")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("responses status=%d body=%s", w.Code, w.Body.String())
+	}
+	rsResp := w.Body.String()
+	if strings.Contains(rsResp, "response.output_text.delta") {
+		t.Fatalf("responses leaked brief as text delta on pure tool call: %s", rsResp)
+	}
+	if !strings.Contains(rsResp, `"type":"function_call"`) || !strings.Contains(rsResp, `workspace_shell`) {
+		t.Fatalf("responses missing function_call: %s", rsResp)
+	}
+
+	// 2. Anthropic streaming
+	anBody := `{"model":"minimax-m4","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"查看文件"}],"tools":[{"name":"workspace_shell","description":"Run shell","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}]}`
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(anBody))
+	req2.Header.Set("x-api-key", "tok-test")
+	w2 := httptest.NewRecorder()
+	srv.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("anthropic status=%d body=%s", w2.Code, w2.Body.String())
+	}
+	anResp := w2.Body.String()
+	if strings.Contains(anResp, `"type":"text_delta"`) {
+		t.Fatalf("anthropic leaked brief as text_delta on pure tool call: %s", anResp)
+	}
+	if !strings.Contains(anResp, `"type":"tool_use"`) || !strings.Contains(anResp, `workspace_shell`) {
+		t.Fatalf("anthropic missing tool_use: %s", anResp)
+	}
+
+	// 3. OpenAI Chat Completions streaming
+	oaBody := `{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"查看文件"}],"tools":[{"type":"function","function":{"name":"workspace_shell","description":"Run shell","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}]}`
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(oaBody))
+	req3.Header.Set("Authorization", "Bearer tok-test")
+	w3 := httptest.NewRecorder()
+	srv.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusOK {
+		t.Fatalf("openai status=%d body=%s", w3.Code, w3.Body.String())
+	}
+	oaResp := w3.Body.String()
+	if strings.Contains(oaResp, `"content":"{\"name\"`) {
+		t.Fatalf("openai leaked brief as content on pure tool call: %s", oaResp)
+	}
+	if !strings.Contains(oaResp, `"finish_reason":"tool_calls"`) || !strings.Contains(oaResp, `workspace_shell`) {
+		t.Fatalf("openai missing tool_calls: %s", oaResp)
 	}
 }

@@ -411,6 +411,7 @@ func (s *Server) responsesStreamOut(w http.ResponseWriter, r *http.Request, body
 
 	var emittedText strings.Builder
 	wrote := false
+	sawRawText := false
 	sawFinish := false
 	var toolFilter *doubao.ToolStreamFilter
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
@@ -448,6 +449,9 @@ loop:
 					})
 				}
 			case evText:
+				if e.text != "" {
+					sawRawText = true
+				}
 				chunk := e.text
 				if toolFilter != nil {
 					chunk = toolFilter.Feed(chunk)
@@ -467,7 +471,7 @@ loop:
 				}
 			case evFinish:
 				sawFinish = true
-				if !wrote && e.brief != "" {
+				if !wrote && !sawRawText && e.brief != "" {
 					chunk := e.brief
 					if toolFilter != nil {
 						chunk = toolFilter.Feed(chunk)

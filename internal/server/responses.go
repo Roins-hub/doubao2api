@@ -628,6 +628,7 @@ loop:
 	if chars == 0 && len(toolCalls) == 0 {
 		s.deleteConv(convKey)
 	}
+	s.checkPostStreamQuota(acct, convKey, fullText)
 	if !sawFinish && chars == 0 {
 		logf("pump_eof_without_finish acct=%s proto=responses stream=true", acct)
 	}

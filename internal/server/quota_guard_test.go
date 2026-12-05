@@ -213,3 +213,36 @@ func TestTransient502CompactRetryAndFailoverLogs(t *testing.T) {
 		t.Fatalf("expected request log account chain %q, got: %s", wantChain, logResp)
 	}
 }
+
+func TestPeekStreamForQuotaLargeFullMsgNotify(t *testing.T) {
+	hugeEcho := strings.Repeat("用户长上下文内容ABC123", 6000) // > 120KB FULL_MSG_NOTIFY
+	ackEv := "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-big-1\",\"section_id\":\"sec-1\"}}\n\n"
+	fullMsgEv := "event: FULL_MSG_NOTIFY\ndata: {\"message\":{\"content\":\"" + hugeEcho + "\"}}\n\n"
+	quotaChunkEv := "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_value\":{\"content_block\":[{\"block_type\":10000,\"content\":{\"text_block\":{\"text\":\"近 7 天免费额度已用完，预计12月12日 20:30 恢复。开通订阅畅享更多额度。\"}}}]}}]}\n\n"
+
+	// 1. 长上下文 + 额度耗尽：必须穿透 >120KB FULL_MSG_NOTIFY 成功拦截
+	_, qmsg := peekStreamForQuota(strings.NewReader("event: SSE_HEARTBEAT\ndata: {}\n\n" + ackEv + fullMsgEv + quotaChunkEv))
+	if !strings.Contains(qmsg, "免费额度已用完") || !strings.Contains(qmsg, "12月12日 20:30") {
+		t.Fatalf("expected quota exhausted to be caught after >120KB FULL_MSG_NOTIFY, got %q", qmsg)
+	}
+
+	// 2. 长上下文 + 正常思考/正文：不能误判，且 SSE_ACK 与正文需完整重放
+	normalEv := "event: STREAM_CHUNK\ndata: {\"patch_op\":[{\"patch_value\":{\"content_block\":[{\"block_type\":10040,\"content\":{\"thinking_block\":{\"streaming_title\":\"正在分析\"}}}]}}]}\n\n" +
+		"event: CHUNK_DELTA\ndata: {\"text\":\"正常回答内容\"}\n\n" +
+		"event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"
+	rdr, qmsg2 := peekStreamForQuota(strings.NewReader(ackEv + fullMsgEv + normalEv))
+	if qmsg2 != "" {
+		t.Fatalf("unexpected quota hit on normal stream: %q", qmsg2)
+	}
+	replayed, err := io.ReadAll(rdr)
+	if err != nil {
+		t.Fatalf("read replayed stream: %v", err)
+	}
+	s := string(replayed)
+	if !strings.Contains(s, "conv-big-1") || !strings.Contains(s, "正在分析") || !strings.Contains(s, "正常回答内容") {
+		t.Fatalf("replayed stream missing expected frames: %s", s)
+	}
+	if strings.Contains(s, "FULL_MSG_NOTIFY") {
+		t.Fatalf("expected FULL_MSG_NOTIFY to be dropped from peek buffer")
+	}
+}

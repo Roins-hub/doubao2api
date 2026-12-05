@@ -516,6 +516,7 @@ finish:
 	if chars == 0 && len(toolCalls) == 0 {
 		s.deleteConv(convKey)
 	}
+	s.checkPostStreamQuota(acct, convKey, emittedText.String())
 	logf("ok acct=%s model=%s proto=anthropic stream=true stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)

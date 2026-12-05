@@ -582,8 +582,8 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 
 	large := s.cfg.Pool.LargeRequestBytes > 0 && len(probeBody) >= s.cfg.Pool.LargeRequestBytes
 	maxAttempts := s.pool.Len()
-	if maxAttempts > 3 {
-		maxAttempts = 3
+	if maxAttempts > 8 {
+		maxAttempts = 8
 	}
 	tried := map[string]bool{}
 	var triedOrder []string
@@ -968,6 +968,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 				if chars == 0 && len(toolCalls) == 0 {
 					s.deleteConv(convKey)
 				}
+				s.checkPostStreamQuota(acct, convKey, sk.final.String())
 				logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
 				latMs := int(time.Since(opt.started) / time.Millisecond)
 				s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)

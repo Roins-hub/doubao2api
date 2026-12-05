@@ -104,11 +104,14 @@ func parseQuotaCooldown(msg string, now time.Time) time.Duration {
 
 // peekStreamForQuota 在向客户端写 HTTP 200 响应头之前窥探上游 SSE 流开头：
 // - 正常思考/正文在首个有效块立刻放行，无感知零延迟，原样重放已缓冲字节；
+// - 忽略 FULL_MSG_NOTIFY（上游回显完整用户输入，长上下文时常超过 64KB 且 Pump 本身不消费它），
+//   避免长对话时提前耗尽窥探字节上限而漏判紧随其后的额度耗尽提示；
 // - 命中豆包「额度已用完」话术则返回 quotaMsg，让 dispatchChat 无感换号重试。
 func peekStreamForQuota(body io.Reader) (io.Reader, string) {
-	const maxPeekBytes = 64 << 10
+	const maxPeekBytes = 512 << 10
 	br := bufio.NewReaderSize(body, 16<<10)
 	var rawBuf bytes.Buffer
+	var evBuf bytes.Buffer
 	var textAcc strings.Builder
 
 	var curEv string
@@ -118,13 +121,20 @@ func peekStreamForQuota(body io.Reader) (io.Reader, string) {
 	quotaMsg := ""
 
 	flushEv := func() {
+		defer evBuf.Reset()
 		if curEv == "" && len(curData) == 0 {
+			if evBuf.Len() > 0 {
+				rawBuf.Write(evBuf.Bytes())
+			}
 			return
 		}
 		ev := curEv
 		payload := strings.Join(curData, "\n")
 		curEv, curData = "", nil
-		if payload == "" {
+		if ev != "FULL_MSG_NOTIFY" && evBuf.Len() > 0 {
+			rawBuf.Write(evBuf.Bytes())
+		}
+		if payload == "" || ev == "FULL_MSG_NOTIFY" {
 			return
 		}
 		switch ev {
@@ -204,7 +214,7 @@ func peekStreamForQuota(body io.Reader) (io.Reader, string) {
 	for !earlyExit && rawBuf.Len() < maxPeekBytes {
 		line, err := br.ReadString('\n')
 		if len(line) > 0 {
-			rawBuf.WriteString(line)
+			evBuf.WriteString(line)
 			trimmed := strings.TrimRight(line, "\r\n")
 			if trimmed == "" {
 				flushEv()
@@ -219,9 +229,25 @@ func peekStreamForQuota(body io.Reader) (io.Reader, string) {
 			break
 		}
 	}
+	if evBuf.Len() > 0 && curEv != "FULL_MSG_NOTIFY" {
+		rawBuf.Write(evBuf.Bytes())
+		evBuf.Reset()
+	}
 
 	if quotaMsg != "" {
 		return nil, quotaMsg
 	}
 	return io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br), ""
+}
+
+// checkPostStreamQuota 兜底检查：若流结束后正文仍是额度耗尽提示，仍补记账号冷却并解绑粘性会话。
+func (s *Server) checkPostStreamQuota(acct, convKey, fullText string) {
+	if acct == "" || !isQuotaExhaustedText(fullText) {
+		return
+	}
+	cd := parseQuotaCooldown(fullText, time.Now())
+	s.pool.NoteQuotaExhausted(acct, cd, truncate(strings.TrimSpace(fullText), 120))
+	s.pool.UnbindSticky(convKey)
+	s.deleteConv(convKey)
+	logf("quota_exhausted_post acct=%s cooldown=%s msg=%s", acct, cd.Round(time.Minute), truncate(strings.TrimSpace(fullText), 100))
 }

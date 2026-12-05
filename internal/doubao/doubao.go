@@ -200,7 +200,9 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 
 	// 工作模式下若未启用本地 Agent 桥接：
 	// - 携带客户端 tools/MCP 时注入通用工具调用协议；
-	// - 未携带 tools 时注入纯文本 API 约束，防止豆包内置云端 Agent 去读 skill/写沙箱文件导致长任务卡死。
+	// - 未携带 tools 时注入纯文本 API 约束；
+	// - 无论首轮（含长历史压平）还是后续多轮，都在末尾追加近端执行提醒，
+	//   防止超长历史把开头的约束淹没导致模型误调豆包内置沙箱（block_type: 10019）而死等连接。
 	hasClientTools := len(o.Tools) > 0 && o.ToolChoice != "none"
 	if o.WorkMode && !o.AgentTools && strings.TrimSpace(text) != "" {
 		if o.ConversationID == "" {
@@ -210,14 +212,15 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 				const noBuiltinToolGuard = "[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建外部文件，直接把完整回答与代码输出在当前回复正文中。\n\n"
 				text = noBuiltinToolGuard + text
 			}
-		} else if hasClientTools {
-			reminder := "[系统提醒] 严禁调用豆包内置沙箱/文件/技能工具；如需调用外部客户端或MCP工具请用 " + ToolCallOpenTag + `{"name":"...","arguments":{...}}` + ToolCallCloseTag + "，否则直接用纯文本回复用户。"
+		}
+		if hasClientTools {
+			reminder := "[重要执行约束] 严禁调用豆包内置沙箱/本地设备连接/文件/终端/skill 工具（不要尝试连接设备或核查文件状态）；如需执行命令或操作文件，必须且只能直接输出 " + ToolCallOpenTag + `{"name":"...","arguments":{...}}` + ToolCallCloseTag + " 调用 <available_tools> 中的外部工具，否则直接输出纯文本回答。"
 			if strings.HasPrefix(o.ToolChoice, "tool:") {
-				reminder = fmt.Sprintf("[强制要求] 本轮必须用 %s 调用工具 %q。", ToolCallOpenTag, strings.TrimPrefix(o.ToolChoice, "tool:"))
+				reminder = fmt.Sprintf("[强制要求] 严禁调用豆包内置沙箱/文件工具；本轮必须用 %s 调用外部工具 %q。", ToolCallOpenTag, strings.TrimPrefix(o.ToolChoice, "tool:"))
 			}
 			text = text + "\n\n" + reminder
 		} else {
-			text = text + "\n\n[系统提醒：严禁调用豆包内置沙箱、技能文档或文件读写/交付工具，不要在后台处理或创建外部文件，请直接用纯文本或代码块回复用户。]"
+			text = text + "\n\n[重要执行约束] 严禁调用豆包内置沙箱、本地设备连接、技能文档或文件读写/交付工具，不要创建外部文件或后台等待，请直接把完整回答与代码输出在当前回复正文中。"
 		}
 	}
 

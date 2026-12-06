@@ -109,6 +109,8 @@ func New(cfg *config.Config) *Server {
 		s.accs[a.Name] = a
 		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name, Priority: a.Priority})
 	}
+	s.loadPoolState()
+	s.pool.SetOnChange(s.savePoolState)
 	s.loadKeys()
 	s.loadRequestLogs()
 	s.mux.HandleFunc("POST /v1/chat/completions", s.withAuth(s.chatCompletions))

@@ -76,12 +76,29 @@ type sticky struct {
 
 // Pool key 池。
 type Pool struct {
-	mu     sync.Mutex
-	opt    Options
-	items  []*Handle
-	byName map[string]*Handle
-	sticky map[string]sticky
-	rnd    *rand.Rand
+	mu       sync.Mutex
+	opt      Options
+	items    []*Handle
+	byName   map[string]*Handle
+	sticky   map[string]sticky
+	rnd      *rand.Rand
+	onChange func()
+}
+
+// SetOnChange 注册持久状态变更回调（冷却/停用/恢复/移除时在释放锁后调用）。
+func (p *Pool) SetOnChange(fn func()) {
+	p.mu.Lock()
+	p.onChange = fn
+	p.mu.Unlock()
+}
+
+func (p *Pool) notifyChange() {
+	p.mu.Lock()
+	fn := p.onChange
+	p.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // New 创建池。
@@ -114,7 +131,7 @@ func (p *Pool) Add(k Key) {
 // Remove 从池中移除一个 key（面板停用账号）。
 func (p *Pool) Remove(name string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	_, existed := p.byName[name]
 	delete(p.byName, name)
 	out := p.items[:0]
 	for _, e := range p.items {
@@ -123,6 +140,10 @@ func (p *Pool) Remove(name string) {
 		}
 	}
 	p.items = out
+	p.mu.Unlock()
+	if existed {
+		p.notifyChange()
+	}
 }
 
 // SetPriority 动态更新某账号的调度优先级（越小越优先，<=0 归为 10）。
@@ -298,9 +319,9 @@ func (p *Pool) Release(name string) {
 // Enable 解除停用并清空失败/冷却状态（Cookie 更新或人工恢复时调用）。
 func (p *Pool) Enable(name string) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	e, ok := p.byName[name]
 	if !ok {
+		p.mu.Unlock()
 		return false
 	}
 	e.disabled = false
@@ -308,6 +329,8 @@ func (p *Pool) Enable(name string) bool {
 	e.fails = 0
 	e.coolUntil = time.Time{}
 	e.coolKind = coolNone
+	p.mu.Unlock()
+	p.notifyChange()
 	return true
 }
 
@@ -327,9 +350,9 @@ func (p *Pool) NoteSuccess(name string) {
 // NoteRateLimit 记录限流：冷却 + 计失败次数。
 func (p *Pool) NoteRateLimit(name string, retryAfter time.Duration) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	e, ok := p.byName[name]
 	if !ok {
+		p.mu.Unlock()
 		return
 	}
 	e.fails++
@@ -339,14 +362,16 @@ func (p *Pool) NoteRateLimit(name string, retryAfter time.Duration) {
 	}
 	e.coolUntil = time.Now().Add(d)
 	e.coolKind = coolRateLimit
+	p.mu.Unlock()
+	p.notifyChange()
 }
 
 // NoteQuotaExhausted 记录账号额度耗尽：按恢复时间冷却并记录原因，便于面板展示且支持人工一键恢复。
 func (p *Pool) NoteQuotaExhausted(name string, cooldown time.Duration, reason string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	e, ok := p.byName[name]
 	if !ok {
+		p.mu.Unlock()
 		return
 	}
 	e.fails++
@@ -358,6 +383,8 @@ func (p *Pool) NoteQuotaExhausted(name string, cooldown time.Duration, reason st
 	if reason != "" {
 		e.reason = reason
 	}
+	p.mu.Unlock()
+	p.notifyChange()
 }
 
 // NoteOverload 记录 5xx/过载：短冷却。
@@ -376,11 +403,15 @@ func (p *Pool) NoteOverload(name string) {
 // NoteAuthFailure 鉴权失败：直接停用，避免反复用坏 key。
 func (p *Pool) NoteAuthFailure(name, reason string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if e, ok := p.byName[name]; ok {
-		e.disabled = true
-		e.reason = reason
+	e, ok := p.byName[name]
+	if !ok {
+		p.mu.Unlock()
+		return
 	}
+	e.disabled = true
+	e.reason = reason
+	p.mu.Unlock()
+	p.notifyChange()
 }
 
 // ---------- 会话粘性 ----------
@@ -483,4 +514,83 @@ func (p *Pool) Healthy() int {
 		}
 	}
 	return n
+}
+
+// PersistedState 跨重启持久化的账号号池状态（额度冷却、限流冷却、鉴权停用）。
+type PersistedState struct {
+	CoolUntil time.Time `json:"cool_until,omitempty"`
+	CoolKind  string    `json:"cool_kind,omitempty"` // quota / rate_limit
+	Disabled  bool      `json:"disabled,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	Fails     int       `json:"fails,omitempty"`
+}
+
+// ExportState 导出需要跨重启保留的状态（不持久化短暂的 15s 偶发 5xx 过载冷却）。
+func (p *Pool) ExportState() map[string]PersistedState {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	out := make(map[string]PersistedState)
+	for _, e := range p.items {
+		if e.disabled {
+			out[e.name] = PersistedState{
+				Disabled: true,
+				Reason:   e.reason,
+				Fails:    e.fails,
+			}
+			continue
+		}
+		if now.Before(e.coolUntil) && (e.coolKind == coolQuota || e.coolKind == coolRateLimit) {
+			kind := "rate_limit"
+			if e.coolKind == coolQuota {
+				kind = "quota"
+			}
+			out[e.name] = PersistedState{
+				CoolUntil: e.coolUntil,
+				CoolKind:  kind,
+				Reason:    e.reason,
+				Fails:     e.fails,
+			}
+		}
+	}
+	return out
+}
+
+// RestoreState 在网关启动或加载账号后恢复尚未过期的持久化冷却/停用状态。
+func (p *Pool) RestoreState(states map[string]PersistedState) int {
+	if len(states) == 0 {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	restored := 0
+	for name, st := range states {
+		e, ok := p.byName[name]
+		if !ok {
+			continue
+		}
+		if st.Disabled {
+			e.disabled = true
+			e.reason = st.Reason
+			e.fails = st.Fails
+			restored++
+			continue
+		}
+		if now.Before(st.CoolUntil) {
+			e.coolUntil = st.CoolUntil
+			if st.CoolKind == "quota" {
+				e.coolKind = coolQuota
+			} else {
+				e.coolKind = coolRateLimit
+			}
+			e.reason = st.Reason
+			e.fails = st.Fails
+			if e.fails <= 0 {
+				e.fails = 1
+			}
+			restored++
+		}
+	}
+	return restored
 }

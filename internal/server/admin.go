@@ -214,6 +214,7 @@ func (s *Server) loadAccountsFile() {
 	s.mu.Unlock()
 	if n > 0 {
 		logf("startup_accounts loaded=%d total=%d", n, s.pool.Len())
+		s.loadPoolState()
 	}
 }
 

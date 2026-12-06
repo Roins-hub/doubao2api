@@ -81,3 +81,23 @@ func TestRequestLogsRecordPersistAndAdminAPI(t *testing.T) {
 		t.Fatalf("expected 2 reloaded logs, got %d", gotLen)
 	}
 }
+
+func TestFormatConvLabelExtractsShortSessionID(t *testing.T) {
+	ccJSON := `u:{"device_id":"935ed6363398b3b36511583334930d5808d745eeca9a9d1311b3b09819ab4025","account_uuid":"","session_id":"1c1be658-7352-42e0-b2d7-1c872676c29d"}`
+	if got := formatConvLabel(ccJSON, "/v1/messages"); got != "messages · 1c1be658" {
+		t.Fatalf("claude code json label = %q, want %q", got, "messages · 1c1be658")
+	}
+
+	ccLegacy := `u:user_abc123_account__session_9f8e7d6c-1111-2222-3333-444455556666`
+	if got := formatConvLabel(ccLegacy, "/v1/messages"); got != "messages · 9f8e7d6c" {
+		t.Fatalf("claude code legacy label = %q, want %q", got, "messages · 9f8e7d6c")
+	}
+
+	if got := formatConvLabel("h:123456", "/v1/responses"); got != "responses" {
+		t.Fatalf("responses fallback = %q, want responses", got)
+	}
+
+	if got := formatConvLabel("c:panel-test", "/v1/chat/completions"); got != "panel-test" {
+		t.Fatalf("short custom conv = %q, want panel-test", got)
+	}
+}

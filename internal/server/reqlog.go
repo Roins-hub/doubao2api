@@ -92,14 +92,7 @@ func (s *Server) recordRequestLog(entry RequestLog) {
 	reqLogMu.Unlock()
 }
 
-// formatConvLabel 把内部 conversationKey 转为可读的会话/来源标识。
-func formatConvLabel(convKey, endpoint string) string {
-	switch {
-	case strings.HasPrefix(convKey, "c:"):
-		return strings.TrimPrefix(convKey, "c:")
-	case strings.HasPrefix(convKey, "u:"):
-		return strings.TrimPrefix(convKey, "u:")
-	}
+func endpointProtoLabel(endpoint string) string {
 	switch {
 	case strings.Contains(endpoint, "responses"):
 		return "responses"
@@ -112,6 +105,65 @@ func formatConvLabel(convKey, endpoint string) string {
 	default:
 		return "api"
 	}
+}
+
+func shortConvID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if len(id) > 12 {
+		return id[:8]
+	}
+	return id
+}
+
+// cleanConvDisplay 把冗长的客户端元数据标识（如 Claude Code JSON user_id 或超长 UUID）整理为简洁可读的会话标签。
+func cleanConvDisplay(raw, endpoint string) string {
+	raw = strings.TrimSpace(raw)
+	proto := endpointProtoLabel(endpoint)
+	if raw == "" {
+		return proto
+	}
+	// 1. 新版 Claude Code JSON 格式: {"device_id":"...","account_uuid":"","session_id":"1c1be658-..."}
+	if strings.HasPrefix(raw, "{") && strings.HasSuffix(raw, "}") {
+		var meta struct {
+			SessionID      string `json:"session_id"`
+			ConversationID string `json:"conversation_id"`
+			ConversationId string `json:"conversationId"`
+			DeviceID       string `json:"device_id"`
+		}
+		if json.Unmarshal([]byte(raw), &meta) == nil {
+			for _, cand := range []string{meta.SessionID, meta.ConversationID, meta.ConversationId, meta.DeviceID} {
+				if sid := shortConvID(cand); sid != "" {
+					return proto + " · " + sid
+				}
+			}
+		}
+	}
+	// 2. 旧版 Claude Code 格式: user_<hash>_account__session_<uuid>
+	if idx := strings.Index(raw, "_session_"); idx >= 0 {
+		if sid := shortConvID(raw[idx+len("_session_"):]); sid != "" {
+			return proto + " · " + sid
+		}
+	}
+	// 3. 普通自定义会话名保持原样，超长则截断避免撑爆日志表格
+	runes := []rune(raw)
+	if len(runes) > 28 {
+		return string(runes[:24]) + "…"
+	}
+	return raw
+}
+
+// formatConvLabel 把内部 conversationKey 转为可读的会话/来源标识。
+func formatConvLabel(convKey, endpoint string) string {
+	switch {
+	case strings.HasPrefix(convKey, "c:"):
+		return cleanConvDisplay(strings.TrimPrefix(convKey, "c:"), endpoint)
+	case strings.HasPrefix(convKey, "u:"):
+		return cleanConvDisplay(strings.TrimPrefix(convKey, "u:"), endpoint)
+	}
+	return endpointProtoLabel(endpoint)
 }
 
 // adminListLogs 返回最近请求日志（倒序，最新在前）。
@@ -133,7 +185,11 @@ func (s *Server) adminListLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]RequestLog, 0, limit)
 	for i := n - 1; i >= n-limit; i-- {
-		out = append(out, reqLogsBuf[i])
+		item := reqLogsBuf[i]
+		if strings.HasPrefix(strings.TrimSpace(item.Conv), "{") || strings.Contains(item.Conv, "_session_") {
+			item.Conv = cleanConvDisplay(item.Conv, item.Endpoint)
+		}
+		out = append(out, item)
 	}
 	reqLogMu.RUnlock()
 

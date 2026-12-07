@@ -466,8 +466,21 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	}
 	defer resp.Body.Close()
 
+	streamBody, quotaMsg := peekStreamForQuota(resp.Body)
+	if quotaMsg != "" {
+		cd := parseQuotaCooldown(quotaMsg, time.Now())
+		s.pool.NoteQuotaExhausted(acct.Name, cd, truncate(quotaMsg, 120))
+		s.pool.UnbindSticky(convKey)
+		s.deleteConv(convKey)
+		logf("quota_exhausted acct=%s cooldown=%s msg=%s", acct.Name, cd.Round(time.Minute), truncate(quotaMsg, 100))
+		return http.StatusTooManyRequests, true, fmt.Sprintf("账号 %s 额度已用完（%s）", acct.Name, truncate(quotaMsg, 80))
+	}
+
 	hdr := w.Header()
 	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
+	if acct.Name != "" {
+		hdr.Set("X-Doubao-Account", acct.Name)
+	}
 	hdr.Set("Cache-Control", "no-cache")
 	hdr.Set("Connection", "keep-alive")
 	hdr.Set("X-Accel-Buffering", "no")
@@ -499,7 +512,7 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	sk := &sink{ch: make(chan ev, 64)}
 	go func() {
 		defer close(sk.ch)
-		if err := doubao.Pump(resp.Body, sk); err != nil && err != io.EOF {
+		if err := doubao.Pump(streamBody, sk); err != nil && err != io.EOF {
 			if ctx.Err() == nil {
 				logf("agent_pump_err conv=%s err=%v", convKey, err)
 			}
@@ -511,6 +524,7 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	defer ticker.Stop()
 
 	wrote := false
+	sawRawText := false
 	thinkOpened := false
 	convID := ""
 	sectionID := ""
@@ -545,6 +559,9 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 			}
 			switch e.kind {
 			case evText:
+				if e.text != "" {
+					sawRawText = true
+				}
 				closeThink()
 				wrote = true
 				writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.text}, nil, nil)
@@ -567,7 +584,7 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 					sess.mu.Unlock()
 				}
 			case evFinish:
-				if e.brief != "" && !wrote && sk.final.Len() == 0 {
+				if e.brief != "" && !wrote && !sawRawText {
 					closeThink()
 					wrote = true
 					sk.final.WriteString(e.brief)
@@ -585,6 +602,7 @@ finish:
 	if convID != "" {
 		s.setConv(convKey, convID, sectionID, acct.Name)
 	}
+	s.checkPostStreamQuota(acct.Name, convKey, sk.final.String())
 
 	pmu.Lock()
 	pc := pending

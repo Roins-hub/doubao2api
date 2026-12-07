@@ -45,12 +45,13 @@ func (s *Server) adminTestAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "账号不存在或未加载到网关: "+name, "account_not_found", "invalid_request_error")
 		return
 	}
+	snap := s.modelsSnapshot()
 	modelName := strings.TrimSpace(req.Model)
 	if modelName == "" {
-		modelName = firstNonEmpty(s.cfg.DefaultModel, "deepseek-v4-flash")
+		modelName = firstNonEmpty(snap.DefaultModel(), "deepseek-v4-flash")
 	}
-	modelKey := s.cfg.ResolveModel(modelName)
-	effort := s.resolveEffortForModel(modelName, modelKey, "")
+	modelKey := snap.ResolveModel(modelName)
+	effort := snap.ResolveEffort(modelName, modelKey, "", s.cfg.WorkMode.ReasoningEffort)
 
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" {

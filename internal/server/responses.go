@@ -150,8 +150,9 @@ func (s *Server) openaiResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error(), "bad_json", "invalid_request_error")
 		return
 	}
-	mod := s.parseModelModifiers(rreq.Model)
-	if !s.modelEnabled(mod.baseModel) {
+	snap := s.modelsSnapshot()
+	mod := snap.ParseModelModifiers(rreq.Model, s.cfg.ReasoningMode)
+	if !snap.ModelEnabled(mod.baseModel) {
 		writeErr(w, http.StatusNotFound, "模型已停用: "+mod.displayModel, "model_disabled", "invalid_request_error")
 		return
 	}
@@ -172,7 +173,7 @@ func (s *Server) openaiResponses(w http.ResponseWriter, r *http.Request) {
 	if effort == "" {
 		effort = mod.effortOverride
 	}
-	effort = s.resolveEffortForModel(mod.baseModel, s.cfg.ResolveModel(mod.baseModel), effort)
+	effort = snap.ResolveEffort(mod.baseModel, snap.ResolveModel(mod.baseModel), effort, s.cfg.WorkMode.ReasoningEffort)
 
 	creq := doubao.ChatRequest{
 		Model:     mod.displayModel,
@@ -191,6 +192,7 @@ func (s *Server) openaiResponses(w http.ResponseWriter, r *http.Request) {
 		tools:        doubao.ConvertOpenAITools(rreq.Tools),
 		toolChoice:   doubao.ParseToolChoice(rreq.ToolChoice),
 		started:      started,
+		snap:         snap,
 	}
 	opt.emit = func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool) {
 		if rreq.Stream {
@@ -205,8 +207,8 @@ func buildResponseObject(respID, model, status string, createdAt int64, itemID, 
 	output := []any{}
 	if itemID != "" {
 		itemStatus := "in_progress"
-		if status == "completed" {
-			itemStatus = "completed"
+		if status == "completed" || status == "incomplete" {
+			itemStatus = status
 		}
 		output = append(output, map[string]any{
 			"id":     itemID,
@@ -240,7 +242,10 @@ func buildResponseObject(respID, model, status string, createdAt int64, itemID, 
 		"model":      model,
 		"output":     output,
 	}
-	if status == "completed" {
+	if status == "incomplete" {
+		resp["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
+	}
+	if status == "completed" || status == "incomplete" {
 		resp["output_text"] = text
 		resp["usage"] = map[string]any{
 			"input_tokens":          inTok,
@@ -413,13 +418,30 @@ func (s *Server) responsesStreamOut(w http.ResponseWriter, r *http.Request, body
 	wrote := false
 	sawRawText := false
 	sawFinish := false
+	maxRunes := maxRunesForTokens(opt.maxTokens)
+	usedRunes := 0
+	hitMaxTokens := false
 	var toolFilter *doubao.ToolStreamFilter
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
 		toolFilter = doubao.NewToolStreamFilter(opt.tools, "call_")
 	}
 
+	applyBudget := func(chunk string) (string, bool) {
+		if maxRunes <= 0 {
+			usedRunes += utf8.RuneCountInString(chunk)
+			return chunk, false
+		}
+		rem := maxRunes - usedRunes
+		if rem <= 0 {
+			return "", true
+		}
+		part, used, cut := takeRunes(chunk, rem)
+		usedRunes += used
+		return part, cut
+	}
+
 loop:
-	for {
+	for !hitMaxTokens {
 		select {
 		case <-r.Context().Done():
 			return http.StatusOK, false
@@ -430,6 +452,27 @@ loop:
 			}
 		case e, ok := <-sk.ch:
 			if !ok {
+				if pumpErr != nil || !sawFinish {
+					errMsg := "上游流未收到结束事件即关闭 (unexpected EOF)"
+					if pumpErr != nil {
+						errMsg = "上游流式传输中断: " + pumpErr.Error()
+					} else {
+						logf("pump_eof_without_finish acct=%s proto=responses stream=true", acct)
+					}
+					writeResponsesEvent(w, fl, "response.failed", map[string]any{
+						"type":            "response.failed",
+						"sequence_number": nextSeq(),
+						"response": map[string]any{
+							"id": respID, "object": "response", "status": "failed",
+							"error": map[string]any{"code": "upstream_error", "message": errMsg},
+						},
+					})
+					chars := utf8.RuneCountInString(emittedText.String())
+					latMs := int(time.Since(opt.started) / time.Millisecond)
+					s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusBadGateway, latMs)
+					s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusBadGateway, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path, Error: errMsg})
+					return http.StatusBadGateway, false
+				}
 				break loop
 			}
 			switch e.kind {
@@ -437,16 +480,22 @@ loop:
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evReason:
 				if e.text != "" && !msgOpened {
-					openReason()
-					emittedReason.WriteString(e.text)
-					writeResponsesEvent(w, fl, "response.reasoning_summary_text.delta", map[string]any{
-						"type":            "response.reasoning_summary_text.delta",
-						"sequence_number": nextSeq(),
-						"item_id":         reasonID,
-						"output_index":    reasonOutIdx,
-						"summary_index":   0,
-						"delta":           e.text,
-					})
+					part, cut := applyBudget(e.text)
+					if part != "" {
+						openReason()
+						emittedReason.WriteString(part)
+						writeResponsesEvent(w, fl, "response.reasoning_summary_text.delta", map[string]any{
+							"type":            "response.reasoning_summary_text.delta",
+							"sequence_number": nextSeq(),
+							"item_id":         reasonID,
+							"output_index":    reasonOutIdx,
+							"summary_index":   0,
+							"delta":           part,
+						})
+					}
+					if cut {
+						hitMaxTokens = true
+					}
 				}
 			case evText:
 				if e.text != "" {
@@ -456,18 +505,22 @@ loop:
 				if toolFilter != nil {
 					chunk = toolFilter.Feed(chunk)
 				}
-				if chunk != "" {
+				part, cut := applyBudget(chunk)
+				if part != "" {
 					openMsg()
 					wrote = true
-					emittedText.WriteString(chunk)
+					emittedText.WriteString(part)
 					writeResponsesEvent(w, fl, "response.output_text.delta", map[string]any{
 						"type":            "response.output_text.delta",
 						"sequence_number": nextSeq(),
 						"item_id":         msgID,
 						"output_index":    msgOutIdx,
 						"content_index":   0,
-						"delta":           chunk,
+						"delta":           part,
 					})
+				}
+				if cut {
+					hitMaxTokens = true
 				}
 			case evFinish:
 				sawFinish = true
@@ -476,57 +529,61 @@ loop:
 					if toolFilter != nil {
 						chunk = toolFilter.Feed(chunk)
 					}
-					if chunk != "" {
+					part, cut := applyBudget(chunk)
+					if part != "" {
 						openMsg()
 						wrote = true
-						emittedText.WriteString(chunk)
+						emittedText.WriteString(part)
 						writeResponsesEvent(w, fl, "response.output_text.delta", map[string]any{
 							"type":            "response.output_text.delta",
 							"sequence_number": nextSeq(),
 							"item_id":         msgID,
 							"output_index":    msgOutIdx,
 							"content_index":   0,
-							"delta":           chunk,
+							"delta":           part,
 						})
+					}
+					if cut {
+						hitMaxTokens = true
 					}
 				}
 			}
 		}
 	}
 
-	if pumpErr != nil {
-		writeResponsesEvent(w, fl, "response.failed", map[string]any{
-			"type":            "response.failed",
-			"sequence_number": nextSeq(),
-			"response": map[string]any{
-				"id": respID, "object": "response", "status": "failed",
-				"error": map[string]any{"code": "upstream_error", "message": "上游流式传输中断: " + pumpErr.Error()},
-			},
-		})
-		return http.StatusBadGateway, false
-	}
-
 	var toolCalls []doubao.ParsedToolCall
-	if toolFilter != nil {
+	if toolFilter != nil && !hitMaxTokens {
 		rem, calls := toolFilter.Flush()
 		if rem != "" {
-			openMsg()
-			wrote = true
-			emittedText.WriteString(rem)
-			writeResponsesEvent(w, fl, "response.output_text.delta", map[string]any{
-				"type":            "response.output_text.delta",
-				"sequence_number": nextSeq(),
-				"item_id":         msgID,
-				"output_index":    msgOutIdx,
-				"content_index":   0,
-				"delta":           rem,
-			})
+			part, cut := applyBudget(rem)
+			if part != "" {
+				openMsg()
+				wrote = true
+				emittedText.WriteString(part)
+				writeResponsesEvent(w, fl, "response.output_text.delta", map[string]any{
+					"type":            "response.output_text.delta",
+					"sequence_number": nextSeq(),
+					"item_id":         msgID,
+					"output_index":    msgOutIdx,
+					"content_index":   0,
+					"delta":           part,
+				})
+			}
+			if cut {
+				hitMaxTokens = true
+			}
 		}
 		toolCalls = calls
 	}
 
 	closeReason()
 	fullText := emittedText.String()
+	finalStatus := "completed"
+	finalEvent := "response.completed"
+	if hitMaxTokens {
+		finalStatus = "incomplete"
+		finalEvent = "response.incomplete"
+	}
 	finalMsgID := ""
 	if msgOpened || len(toolCalls) == 0 {
 		openMsg()
@@ -559,7 +616,7 @@ loop:
 			"item": map[string]any{
 				"id":     msgID,
 				"type":   "message",
-				"status": "completed",
+				"status": finalStatus,
 				"role":   "assistant",
 				"content": []any{
 					map[string]any{
@@ -617,11 +674,14 @@ loop:
 			},
 		})
 	}
-	outTok := estimateTokens(fullText)
-	writeResponsesEvent(w, fl, "response.completed", map[string]any{
-		"type":            "response.completed",
+	outTok := estimateTokens(fullText + emittedReason.String())
+	if opt.maxTokens > 0 && outTok > opt.maxTokens {
+		outTok = opt.maxTokens
+	}
+	writeResponsesEvent(w, fl, finalEvent, map[string]any{
+		"type":            finalEvent,
 		"sequence_number": nextSeq(),
-		"response":        buildResponseObject(respID, opt.displayModel, "completed", nowSec, finalMsgID, fullText, opt.promptTokens, outTok, toolCalls...),
+		"response":        buildResponseObject(respID, opt.displayModel, finalStatus, nowSec, finalMsgID, fullText, opt.promptTokens, outTok, toolCalls...),
 	})
 
 	chars := utf8.RuneCountInString(fullText)
@@ -629,10 +689,7 @@ loop:
 		s.deleteConv(convKey)
 	}
 	s.checkPostStreamQuota(acct, convKey, fullText)
-	if !sawFinish && chars == 0 {
-		logf("pump_eof_without_finish acct=%s proto=responses stream=true", acct)
-	}
-	logf("ok acct=%s model=%s proto=responses stream=true latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
+	logf("ok acct=%s model=%s proto=responses stream=true status=%s latency=%s chars=%d", acct, opt.displayModel, finalStatus, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
@@ -640,21 +697,27 @@ loop:
 }
 
 type respWholeSink struct {
-	text  strings.Builder
-	brief string
-	conv  string
-	sec   string
+	text      strings.Builder
+	brief     string
+	conv      string
+	sec       string
+	sawFinish bool
 }
 
-func (c *respWholeSink) OnText(d string)                  { c.text.WriteString(d) }
-func (c *respWholeSink) OnReasoning(string)               {}
-func (c *respWholeSink) OnConversation(conv, sec string)  { c.conv, c.sec = conv, sec }
-func (c *respWholeSink) OnFinish(_ int, brief string)     { c.brief = brief }
+func (c *respWholeSink) OnText(d string)                 { c.text.WriteString(d) }
+func (c *respWholeSink) OnReasoning(string)              {}
+func (c *respWholeSink) OnConversation(conv, sec string) { c.conv, c.sec = conv, sec }
+func (c *respWholeSink) OnFinish(_ int, brief string)    { c.sawFinish = true; c.brief = brief }
 
 func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct string, opt chatDispatchOpts) (int, bool) {
 	col := &respWholeSink{}
 	if err := doubao.Pump(body, col); err != nil && err != io.EOF {
 		writeErr(w, http.StatusBadGateway, "上游响应流中断: "+err.Error(), "upstream_stream_error", "api_error")
+		return http.StatusBadGateway, false
+	}
+	if !col.sawFinish {
+		logf("pump_eof_without_finish acct=%s proto=responses stream=false", acct)
+		writeErr(w, http.StatusBadGateway, "上游流未收到结束事件即关闭 (unexpected EOF)", "upstream_stream_error", "api_error")
 		return http.StatusBadGateway, false
 	}
 	if col.conv != "" {
@@ -672,19 +735,31 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
 		text, toolCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
 	}
+	respStatus := "completed"
+	if maxRunes := maxRunesForTokens(opt.maxTokens); maxRunes > 0 && text != "" {
+		part, _, cut := takeRunes(text, maxRunes)
+		text = part
+		if cut {
+			respStatus = "incomplete"
+		}
+	}
 	respID := "resp_" + shortHash(convKey+newUUID())
 	msgID := ""
 	if text != "" || len(toolCalls) == 0 {
 		msgID = "msg_" + shortHash(newUUID())
 	}
 	outTok := estimateTokens(text)
+	if opt.maxTokens > 0 && outTok > opt.maxTokens {
+		outTok = opt.maxTokens
+	}
 	if acct != "" {
 		w.Header().Set("X-Doubao-Account", acct)
 	}
-	writeJSON(w, http.StatusOK, buildResponseObject(respID, opt.displayModel, "completed", time.Now().Unix(), msgID, text, opt.promptTokens, outTok, toolCalls...))
+	writeJSON(w, http.StatusOK, buildResponseObject(respID, opt.displayModel, respStatus, time.Now().Unix(), msgID, text, opt.promptTokens, outTok, toolCalls...))
 
 	chars := utf8.RuneCountInString(text)
-	logf("ok acct=%s model=%s proto=responses stream=false latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
+	s.checkPostStreamQuota(acct, convKey, text)
+	logf("ok acct=%s model=%s proto=responses stream=false status=%s latency=%s chars=%d", acct, opt.displayModel, respStatus, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})

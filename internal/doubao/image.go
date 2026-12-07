@@ -264,6 +264,9 @@ func isPrivateIP(ip net.IP) bool {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 0 {
+			return true
+		}
 		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
 			return true
 		}
@@ -271,9 +274,8 @@ func isPrivateIP(ip net.IP) bool {
 	return false
 }
 
-func validateRemoteImageURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
+func validateRemoteImageURLSyntax(u *url.URL) error {
+	if u == nil {
 		return fmt.Errorf("图片 URL 格式非法")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
@@ -283,36 +285,119 @@ func validateRemoteImageURL(raw string) error {
 	if host == "" || strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
 		return fmt.Errorf("禁止访问本机或内网图片地址")
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateIP(ip) {
-			return fmt.Errorf("禁止访问内网 IP 图片地址")
-		}
-		return nil
-	}
-	addrs, err := net.LookupIP(host)
-	if err != nil || len(addrs) == 0 {
-		return fmt.Errorf("图片域名解析失败")
-	}
-	for _, a := range addrs {
-		if isPrivateIP(a) {
-			return fmt.Errorf("图片域名解析到内网地址，已拦截")
-		}
+	if ip := net.ParseIP(host); ip != nil && isPrivateIP(ip) {
+		return fmt.Errorf("禁止访问内网 IP 图片地址")
 	}
 	return nil
 }
 
+type ipLookupFunc func(ctx context.Context, host string) ([]net.IPAddr, error)
+type rawDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// safeImageDialContext 在实际建连时解析目标域名、校验全部解析 IP 均为公网地址，
+// 并直接向已校验通过的 IP 字面量发起拨号，防止 DNS rebinding / 预检与拨号分离绕过。
+func safeImageDialContext(lookup ipLookupFunc, dial rawDialFunc) rawDialFunc {
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	if dial == nil {
+		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		dial = d.DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("图片目标地址非法")
+		}
+		if host == "" || strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
+			return nil, fmt.Errorf("禁止访问本机或内网图片地址")
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isPrivateIP(ip) {
+				return nil, fmt.Errorf("禁止访问内网 IP 图片地址")
+			}
+			return dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		addrs, err := lookup(ctx, host)
+		if err != nil || len(addrs) == 0 {
+			return nil, fmt.Errorf("图片域名解析失败")
+		}
+		for _, a := range addrs {
+			if isPrivateIP(a.IP) {
+				return nil, fmt.Errorf("图片域名解析到内网地址，已拦截")
+			}
+		}
+		var lastErr error
+		for _, a := range addrs {
+			conn, derr := dial(ctx, network, net.JoinHostPort(a.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+}
+
+// NewSafeImageClient 构造专用于下载用户提供远程图片的 HTTP 客户端：
+// 禁用环境代理、在 DialContext 阶段绑定已校验公网 IP 拨号，并让所有重定向遵守同一策略。
+func NewSafeImageClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	return newSafeImageClientWith(timeout, nil, nil)
+}
+
+func newSafeImageClientWith(timeout time.Duration, lookup ipLookupFunc, dial rawDialFunc) *http.Client {
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           safeImageDialContext(lookup, dial),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("图片链接重定向次数过多")
+			}
+			return validateRemoteImageURLSyntax(req.URL)
+		},
+	}
+}
+
 func fetchRemoteImage(ctx context.Context, client *http.Client, rawURL string) (string, []byte, error) {
-	if err := validateRemoteImageURL(rawURL); err != nil {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", nil, fmt.Errorf("图片 URL 格式非法")
+	}
+	if err := validateRemoteImageURLSyntax(u); err != nil {
 		return "", nil, err
 	}
-	c := *client
-	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return fmt.Errorf("图片链接重定向次数过多")
-		}
-		return validateRemoteImageURL(req.URL.String())
+	timeout := 20 * time.Second
+	if client != nil && client.Timeout > 0 {
+		timeout = client.Timeout
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	c := NewSafeImageClient(timeout)
+	if tr, ok := c.Transport.(*http.Transport); ok {
+		defer tr.CloseIdleConnections()
+	}
+	return fetchRemoteImageWithClient(ctx, c, u.String())
+}
+
+func fetchRemoteImageWithClient(ctx context.Context, c *http.Client, rawURL string) (string, []byte, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", nil, fmt.Errorf("图片 URL 格式非法")
+	}
+	if err := validateRemoteImageURLSyntax(u); err != nil {
+		return "", nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", nil, err
 	}

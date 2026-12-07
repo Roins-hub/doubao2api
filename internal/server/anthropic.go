@@ -159,8 +159,9 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	mod := s.parseModelModifiers(areq.Model)
-	if !s.modelEnabled(mod.baseModel) {
+	snap := s.modelsSnapshot()
+	mod := snap.ParseModelModifiers(areq.Model, s.cfg.ReasoningMode)
+	if !snap.ModelEnabled(mod.baseModel) {
 		writeAnthropicErr(w, http.StatusNotFound, "模型已停用: "+mod.displayModel)
 		return
 	}
@@ -211,7 +212,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	effort = s.resolveEffortForModel(mod.baseModel, s.cfg.ResolveModel(mod.baseModel), effort)
+	effort = snap.ResolveEffort(mod.baseModel, snap.ResolveModel(mod.baseModel), effort, s.cfg.WorkMode.ReasoningEffort)
 
 	creq := doubao.ChatRequest{
 		Model:     mod.displayModel,
@@ -245,6 +246,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		tools:        aTools,
 		toolChoice:   doubao.ParseToolChoice(areq.ToolChoice),
 		started:      started,
+		snap:         snap,
 	}
 	opt.emit = func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool) {
 		if areq.Stream {

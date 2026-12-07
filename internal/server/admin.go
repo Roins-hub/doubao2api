@@ -230,17 +230,12 @@ func (s *Server) adminReloadModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "重新加载配置失败: "+err.Error(), "config_reload_error", "invalid_request_error")
 		return
 	}
-	s.mu.Lock()
-	s.cfg.Models = loaded.Models
-	s.cfg.ModelAliases = loaded.ModelAliases
-	s.cfg.ModelParams = loaded.ModelParams
-	if loaded.DefaultModel != "" {
-		s.cfg.DefaultModel = loaded.DefaultModel
-	}
-	s.mu.Unlock()
-	logf("admin reload-models ok: models=%d aliases=%d", len(loaded.Models), len(loaded.ModelAliases))
+	cur := s.modelsSnapshot()
+	next := newModelSnapshot(loaded, cur.DefaultModel())
+	s.modelSnap.Store(next)
+	logf("admin reload-models ok: models=%d aliases=%d", len(next.models), len(next.modelAliases))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
-		"total": len(loaded.Models),
+		"total": len(next.models),
 	})
 }

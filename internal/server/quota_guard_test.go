@@ -246,3 +246,65 @@ func TestPeekStreamForQuotaLargeFullMsgNotify(t *testing.T) {
 		t.Fatalf("expected FULL_MSG_NOTIFY to be dropped from peek buffer")
 	}
 }
+
+func TestQuotaExhaustedFailoverDefaultAgentBridgeOpenAIStream(t *testing.T) {
+	// 使用默认配置（AgentBridge.Enabled == nil，无客户端 tools，进入 forwardAgentWithTools）：
+	// 验证默认 OpenAI 流式路径同样执行 peekStreamForQuota，命中额度用完自动冷却并无感切换到 acc-2。
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if strings.Contains(r.Header.Get("Cookie"), "acc1_cookie") {
+			b, _ := json.Marshal(map[string]string{"text": "近 7 天免费额度已用完，预计12月12日 20:30 恢复。开通订阅畅享更多额度。"})
+			_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
+			_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+			return
+		}
+		b, _ := json.Marshal(map[string]string{"text": "默认流式路径切号成功"})
+		_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+	}))
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("DOUBAO2API_REQLOGS", filepath.Join(tmp, "request_logs.jsonl"))
+	t.Setenv("DOUBAO2API_KEYS", filepath.Join(tmp, "keys.json"))
+	t.Setenv("DOUBAO2API_USAGE", filepath.Join(tmp, "usage.jsonl"))
+	t.Setenv("DOUBAO2API_ACCOUNTS", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("DOUBAO2API_POOL_STATE", filepath.Join(tmp, "pool_state.json"))
+
+	cfg := &config.Config{
+		APIKeys:      []string{"tok-test"},
+		DefaultModel: "minimax-m4",
+		Models:       []string{"minimax-m4"},
+		Accounts: []config.Account{
+			{Name: "acc-1", Cookie: "sessionid=acc1_cookie", DeviceID: "", Priority: 1},
+			{Name: "acc-2", Cookie: "sessionid=acc2_cookie", DeviceID: "", Priority: 10},
+		},
+	}
+	cfg.WorkMode.Enabled = true
+	// 保持 cfg.AgentBridge.Enabled == nil（默认开启）
+	cfg.Upstream.ChatURL = upstream.URL
+	cfg.Upstream.TimeoutSeconds = 10
+	cfg.Upstream.HeartbeatSeconds = 30
+	cfg.Pool.Deterministic = true
+	srv := New(cfg)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"你好"}]}`))
+	req.Header.Set("Authorization", "Bearer tok-test")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 after failover, got %d: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "默认流式路径切号成功") {
+		t.Fatalf("expected backup account reply, got: %s", body)
+	}
+	if strings.Contains(body, "免费额度已用完") {
+		t.Fatalf("quota exhausted notice leaked into default agent stream: %s", body)
+	}
+	if got := w.Header().Get("X-Doubao-Account"); got != "acc-2" {
+		t.Fatalf("expected X-Doubao-Account=acc-2, got %q", got)
+	}
+}

@@ -181,3 +181,53 @@ func TestToolBridgePureToolCallDoesNotLeakBrief(t *testing.T) {
 		t.Fatalf("openai missing tool_calls: %s", oaResp)
 	}
 }
+
+func TestToolBridgeDefaultAgentBridgeOpenAIStream(t *testing.T) {
+	// 使用默认配置（AgentBridge.Enabled == nil，即默认开启 agent_bridge）：
+	// 当 OpenAI 流式请求携带客户端 tools 时，必须走新的通用工具桥接与 ToolStreamFilter，而非被旧 agent 分支跳过。
+	mockOut := `<doubao_tool_call>{"name":"mcp__fs__read_file","arguments":{"path":"README.md"}}</doubao_tool_call>`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		b, _ := json.Marshal(map[string]string{"text": mockOut})
+		_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"\"}}\n\n"))
+	}))
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("DOUBAO2API_REQLOGS", filepath.Join(tmp, "request_logs.jsonl"))
+	t.Setenv("DOUBAO2API_KEYS", filepath.Join(tmp, "keys.json"))
+	t.Setenv("DOUBAO2API_USAGE", filepath.Join(tmp, "usage.jsonl"))
+	t.Setenv("DOUBAO2API_ACCOUNTS", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("DOUBAO2API_POOL_STATE", filepath.Join(tmp, "pool_state.json"))
+
+	cfg := &config.Config{
+		APIKeys:      []string{"tok-test"},
+		DefaultModel: "minimax-m4",
+		Models:       []string{"minimax-m4"},
+		Accounts:     []config.Account{{Name: "acc-1", Cookie: "sessionid=test", DeviceID: "12345"}},
+	}
+	cfg.WorkMode.Enabled = true
+	// 注意：保持 cfg.AgentBridge.Enabled == nil（默认开启）
+	cfg.Upstream.ChatURL = upstream.URL
+	cfg.Upstream.TimeoutSeconds = 10
+	cfg.Upstream.HeartbeatSeconds = 30
+	srv := New(cfg)
+
+	oaBody := `{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"读 README"}],"tools":[{"type":"function","function":{"name":"mcp__fs__read_file","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(oaBody))
+	req.Header.Set("Authorization", "Bearer tok-test")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	resp := w.Body.String()
+	if !strings.Contains(resp, `"tool_calls"`) || !strings.Contains(resp, `mcp__fs__read_file`) || !strings.Contains(resp, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("default config openai stream bypassed tool bridge: %s", resp)
+	}
+	if strings.Contains(resp, `<doubao_tool_call>`) {
+		t.Fatalf("leaked raw tag: %s", resp)
+	}
+}

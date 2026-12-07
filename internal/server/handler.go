@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -42,11 +43,13 @@ type Server struct {
 	cfg    *config.Config
 	pool   *pool.Pool
 	mux    *http.ServeMux
-	http   *http.Client // 短请求（额度 / 签到 / 扫码 / tool_local）
-	stream *http.Client // 对话流：只限制首包响应超时，不截断长回答
-	accs   map[string]config.Account
+	http      *http.Client // 短请求（额度 / 签到 / 扫码 / tool_local）
+	stream    *http.Client // 对话流：只限制首包响应超时，不截断长回答
+	imageHTTP *http.Client // 远程图片下载专用客户端（拨号阶段强制校验公网 IP，防 SSRF / DNS rebinding）
+	accs      map[string]config.Account
 
-	mu                  sync.Mutex // 保护 accs / fromFile / convs
+	modelSnap           atomic.Pointer[modelSnapshot] // 不可变模型配置快照，无锁原子发布/读取
+	mu                  sync.Mutex                    // 保护 accs / fromFile / convs
 	proxyMu             sync.Mutex // 保护全局/按号代理客户端池
 	proxyHTTP           map[string]*http.Client
 	proxyStream         map[string]*http.Client
@@ -102,9 +105,11 @@ func New(cfg *config.Config) *Server {
 		fromFile: map[string]bool{},
 		convs:    map[string]convState{},
 		upAt:     time.Now(),
-		http:     &http.Client{Timeout: timeout, Transport: newTransport()},
-		stream:   &http.Client{Transport: st},
+		http:      &http.Client{Timeout: timeout, Transport: newTransport()},
+		stream:    &http.Client{Transport: st},
+		imageHTTP: doubao.NewSafeImageClient(timeout),
 	}
+	s.modelSnap.Store(newModelSnapshot(cfg, ""))
 	for _, a := range cfg.Accounts {
 		s.accs[a.Name] = a
 		s.pool.Add(pool.Key{Name: a.Name, Key: a.Name, Priority: a.Priority})
@@ -283,12 +288,12 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) modelEnabled(name string) bool { return s.cfg.ModelEnabled(name) }
+func (s *Server) modelEnabled(name string) bool { return s.modelsSnapshot().ModelEnabled(name) }
 
-func (s *Server) modelItem(m string) map[string]any {
+func (s *Server) modelItemFromSnap(snap *modelSnapshot, m string) map[string]any {
 	item := map[string]any{"id": m, "object": "model", "created": s.upAt.Unix(), "owned_by": "doubao"}
 	win := s.cfg.WorkMode.TotalWindow
-	if mp, ok := s.cfg.ModelParams[m]; ok && mp.TotalWindowSize != "" {
+	if mp, ok := snap.ModelParamFor(m, snap.ResolveModel(m)); ok && mp.TotalWindowSize != "" {
 		win = mp.TotalWindowSize
 	}
 	if n, err := parseInt(win); err == nil && n > 0 {
@@ -299,22 +304,24 @@ func (s *Server) modelItem(m string) map[string]any {
 }
 
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
-	list := s.cfg.ModelList()
+	snap := s.modelsSnapshot()
+	list := snap.ModelList()
 	data := make([]map[string]any, 0, len(list))
 	for _, m := range list {
-		if !s.modelEnabled(m) {
+		if !snap.ModelEnabled(m) {
 			continue
 		}
-		data = append(data, s.modelItem(m))
+		data = append(data, s.modelItemFromSnap(snap, m))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
 func (s *Server) modelByID(w http.ResponseWriter, r *http.Request) {
+	snap := s.modelsSnapshot()
 	id := r.PathValue("id")
-	for _, m := range s.cfg.ModelList() {
-		if m == id && s.modelEnabled(m) {
-			writeJSON(w, http.StatusOK, s.modelItem(m))
+	for _, m := range snap.ModelList() {
+		if m == id && snap.ModelEnabled(m) {
+			writeJSON(w, http.StatusOK, s.modelItemFromSnap(snap, m))
 			return
 		}
 	}
@@ -351,61 +358,11 @@ type modelModifiers struct {
 }
 
 func (s *Server) isKnownModel(name string) bool {
-	if _, ok := s.cfg.ModelAliases[name]; ok {
-		return true
-	}
-	for _, m := range s.cfg.Models {
-		if m == name {
-			return true
-		}
-	}
-	return name == s.cfg.DefaultModel
+	return s.modelsSnapshot().IsKnownModel(name)
 }
 
 func (s *Server) parseModelModifiers(rawModel string) modelModifiers {
-	m := strings.TrimSpace(rawModel)
-	if m == "" {
-		m = s.cfg.DefaultModel
-	}
-	res := modelModifiers{
-		displayModel: m,
-		baseModel:    m,
-		thinkTag:     strings.EqualFold(s.cfg.ReasoningMode, "think_tag"),
-	}
-	if s.isKnownModel(m) {
-		return res
-	}
-	suffixes := []struct {
-		sfx      string
-		effort   string
-		thinkTag bool
-	}{
-		{"-thinking", "5", true},
-		{"-think", "5", true},
-		{"-no-think", "0", false},
-		{"-nothink", "0", false},
-		{"-max", "7", false},
-		{"-xhigh", "6", false},
-		{"-high", "5", false},
-		{"-medium", "4", false},
-		{"-low", "3", false},
-		{"-auto", "8", false},
-	}
-	lower := strings.ToLower(m)
-	for _, item := range suffixes {
-		if strings.HasSuffix(lower, item.sfx) && len(m) > len(item.sfx) {
-			cand := m[:len(m)-len(item.sfx)]
-			if s.isKnownModel(cand) {
-				res.baseModel = cand
-				res.effortOverride = item.effort
-				if item.thinkTag {
-					res.thinkTag = true
-				}
-				break
-			}
-		}
-	}
-	return res
+	return s.modelsSnapshot().ParseModelModifiers(rawModel, s.cfg.ReasoningMode)
 }
 
 type chatDispatchOpts struct {
@@ -419,6 +376,7 @@ type chatDispatchOpts struct {
 	tools        []doubao.ToolDef
 	toolChoice   string
 	started      time.Time
+	snap         *modelSnapshot
 	emit         func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool)
 }
 
@@ -438,12 +396,15 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 }
 
 func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string) ([]byte, error) {
-	return s.buildChatBodyWithBudget(req, baseModel, modelKey, effort, convID, uk, acct, images, tools, toolChoice, 0)
+	return s.buildChatBodyWithBudget(s.modelsSnapshot(), req, baseModel, modelKey, effort, convID, uk, acct, images, tools, toolChoice, 0)
 }
 
-func (s *Server) buildChatBodyWithBudget(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string, maxHistoryRunes int) ([]byte, error) {
+func (s *Server) buildChatBodyWithBudget(snap *modelSnapshot, req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string, maxHistoryRunes int) ([]byte, error) {
+	if snap == nil {
+		snap = s.modelsSnapshot()
+	}
 	memProfile, winSize := s.cfg.WorkMode.MemoryProfile, s.cfg.WorkMode.TotalWindow
-	if mp, ok := s.modelParamFor(baseModel, modelKey); ok {
+	if mp, ok := snap.ModelParamFor(baseModel, modelKey); ok {
 		if mp.MemoryProfile != "" {
 			memProfile = mp.MemoryProfile
 		}
@@ -455,6 +416,7 @@ func (s *Server) buildChatBodyWithBudget(req *doubao.ChatRequest, baseModel, mod
 	if devID == "" {
 		devID = s.firstDeviceID()
 	}
+	useClientTools := len(tools) > 0 && toolChoice != "none"
 	return doubao.BuildBody(req, modelKey, doubao.BuildOptions{
 		BotID:           s.cfg.WorkMode.BotID,
 		ModeID:          s.cfg.WorkMode.ModeID,
@@ -469,7 +431,7 @@ func (s *Server) buildChatBodyWithBudget(req *doubao.ChatRequest, baseModel, mod
 		WorkMode:        s.cfg.WorkMode.Enabled,
 		ConversationID:  convID,
 		UniqueKey:       uk,
-		AgentTools:      s.agentBridgeEnabled(),
+		AgentTools:      s.agentBridgeEnabled() && !useClientTools,
 		Flatten:         s.cfg.Upstream.FlattenHistory,
 		MaxHistoryRunes: maxHistoryRunes,
 		Images:          images,
@@ -525,8 +487,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error(), "bad_json", "invalid_request_error")
 		return
 	}
-	mod := s.parseModelModifiers(req.Model)
-	if !s.modelEnabled(mod.baseModel) {
+	snap := s.modelsSnapshot()
+	mod := snap.ParseModelModifiers(req.Model, s.cfg.ReasoningMode)
+	if !snap.ModelEnabled(mod.baseModel) {
 		writeErr(w, http.StatusNotFound, "模型已停用: "+mod.displayModel, "model_disabled", "invalid_request_error")
 		return
 	}
@@ -537,7 +500,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if effort == "" {
 		effort = mod.effortOverride
 	}
-	effort = s.resolveEffortForModel(mod.baseModel, s.cfg.ResolveModel(mod.baseModel), effort)
+	effort = snap.ResolveEffort(mod.baseModel, snap.ResolveModel(mod.baseModel), effort, s.cfg.WorkMode.ReasoningEffort)
 
 	s.dispatchChat(w, r, &req, raw, chatDispatchOpts{
 		displayModel: mod.displayModel,
@@ -549,28 +512,33 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		tools:        doubao.ConvertOpenAITools(req.Tools),
 		toolChoice:   doubao.ParseToolChoice(req.ToolChoice),
 		started:      started,
+		snap:         snap,
 	})
 }
 
 // dispatchChat 统一选号、换号重试与在途计数（供 OpenAI /v1/chat/completions 与 Anthropic /v1/messages 共用）。
 func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest, raw []byte, opt chatDispatchOpts) {
-	modelKey := s.cfg.ResolveModel(opt.baseModel)
+	snap := opt.snap
+	if snap == nil {
+		snap = s.modelsSnapshot()
+	}
+	modelKey := snap.ResolveModel(opt.baseModel)
 	convKey := conversationKey(req, raw)
 	st := s.getConv(convKey)
 
 	// 先校验请求体合法性，避免参数错误时被吞成 503
-	probeBody, err := s.buildChatBody(req, opt.baseModel, modelKey, opt.effort, "", "probe", config.Account{}, nil, opt.tools, opt.toolChoice)
+	probeBody, err := s.buildChatBodyWithBudget(snap, req, opt.baseModel, modelKey, opt.effort, "", "probe", config.Account{}, nil, opt.tools, opt.toolChoice, 0)
 	if err != nil {
 		replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 		return
 	}
 
-	// 若消息中包含图片，先做一次性解码/下载与格式校验（失败直接返 400）
+	// 若消息中包含图片，先做一次性解码/下载与格式校验（使用绑定已校验公网 IP 拨号的独立客户端，失败直接返 400）
 	allImgRefs := doubao.ExtractImageRefs(req.Messages, false)
 	lastImgRefs := doubao.ExtractImageRefs(req.Messages, true)
 	var allImgInputs, lastImgInputs []doubao.ImageInput
 	if len(allImgRefs) > 0 {
-		allImgInputs, err = doubao.PrepareImageInputs(r.Context(), s.http, allImgRefs)
+		allImgInputs, err = doubao.PrepareImageInputs(r.Context(), s.imageHTTP, allImgRefs)
 		if err != nil {
 			replyErr(w, r, http.StatusBadRequest, err.Error(), "invalid_image", "invalid_request_error")
 			return
@@ -671,7 +639,7 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 			}
 		}
 
-		body, err := s.buildChatBodyWithBudget(req, opt.baseModel, modelKey, opt.effort, convID, uk, acct, uploadedImgs, opt.tools, opt.toolChoice, maxHistoryRunes)
+		body, err := s.buildChatBodyWithBudget(snap, req, opt.baseModel, modelKey, opt.effort, convID, uk, acct, uploadedImgs, opt.tools, opt.toolChoice, maxHistoryRunes)
 		if err != nil {
 			replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 			return
@@ -794,7 +762,8 @@ func (s *Server) doUpstreamPost(ctx context.Context, w http.ResponseWriter, r *h
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest,
 	body []byte, acct config.Account, convKey, uk string, opt chatDispatchOpts) (int, bool, string) {
 
-	if opt.emit == nil && s.agentBridgeEnabled() && req.Stream {
+	useClientTools := len(opt.tools) > 0 && opt.toolChoice != "none"
+	if opt.emit == nil && s.agentBridgeEnabled() && req.Stream && !useClientTools {
 		return s.forwardAgentWithTools(w, r, req, body, acct, convKey, uk, opt)
 	}
 
@@ -1389,59 +1358,7 @@ func normalizeEffort(v string) string {
 }
 
 func (s *Server) resolveEffortForModel(baseModel, modelKey, requested string) string {
-	fallback := normalizeEffort(s.cfg.WorkMode.ReasoningEffort)
-	if fallback == "" {
-		fallback = "5"
-	}
-	mp, ok := s.modelParamFor(baseModel, modelKey)
-	if !ok || len(mp.ReasoningLevels) == 0 {
-		return effortOr(requested, fallback)
-	}
-	supported := make([]string, 0, len(mp.ReasoningLevels))
-	supportedSet := map[string]bool{}
-	for _, lv := range mp.ReasoningLevels {
-		if code := normalizeEffort(lv); code != "" && !supportedSet[code] {
-			supportedSet[code] = true
-			supported = append(supported, code)
-		}
-	}
-	defCode := normalizeEffort(mp.DefaultEffort)
-	if defCode == "" || (len(supported) > 0 && !supportedSet[defCode]) {
-		if supportedSet[fallback] {
-			defCode = fallback
-		} else if len(supported) > 0 {
-			defCode = supported[0]
-		} else {
-			defCode = fallback
-		}
-	}
-	if requested == "" {
-		return defCode
-	}
-	if requested == "0" || supportedSet[requested] {
-		return requested
-	}
-	if requested == "8" {
-		return defCode
-	}
-	reqInt := int(requested[0] - '0')
-	best := defCode
-	bestDist := 99
-	for _, c := range supported {
-		if c == "8" || len(c) != 1 {
-			continue
-		}
-		ci := int(c[0] - '0')
-		d := ci - reqInt
-		if d < 0 {
-			d = -d
-		}
-		if d < bestDist || (d == bestDist && ci > int(best[0]-'0')) {
-			bestDist = d
-			best = c
-		}
-	}
-	return best
+	return s.modelsSnapshot().ResolveEffort(baseModel, modelKey, requested, s.cfg.WorkMode.ReasoningEffort)
 }
 
 func extractCookieValue(cookie, key string) string {
@@ -1456,45 +1373,37 @@ func extractCookieValue(cookie, key string) string {
 
 // modelParamFor 查某模型的上下文参数（先按请求名，再按 model_item_key）。
 func (s *Server) modelParamFor(modelName, modelKey string) (config.ModelParam, bool) {
-	if s.cfg.ModelParams == nil {
-		return config.ModelParam{}, false
-	}
-	if p, ok := s.cfg.ModelParams[modelName]; ok {
-		return p, true
-	}
-	if p, ok := s.cfg.ModelParams[modelKey]; ok {
-		return p, true
-	}
-	return config.ModelParam{}, false
+	return s.modelsSnapshot().ModelParamFor(modelName, modelKey)
 }
 
 // adminModels 模型清单（管理面板用）：含豆包 key、item_id、上下文、倍率。
 func (s *Server) adminModels(w http.ResponseWriter, r *http.Request) {
-	list := s.cfg.ModelList()
+	snap := s.modelsSnapshot()
+	list := snap.ModelList()
 	out := make([]map[string]any, 0, len(list))
 	for _, name := range list {
-		p := s.cfg.ModelParams[name]
+		p, _ := snap.ModelParamFor(name, "")
 		win := s.cfg.WorkMode.TotalWindow
 		if p.TotalWindowSize != "" {
 			win = p.TotalWindowSize
 		}
 		item := map[string]any{
-			"id":             name,
-			"model_item_key": s.cfg.ResolveModel(name),
-			"item_id":        p.ItemID,
-			"memory_profile": p.MemoryProfile,
-			"context_length": atoiSafe(win),
-			"ratio":          p.Ratio,
+			"id":               name,
+			"model_item_key":   snap.ResolveModel(name),
+			"item_id":          p.ItemID,
+			"memory_profile":   p.MemoryProfile,
+			"context_length":   atoiSafe(win),
+			"ratio":            p.Ratio,
 			"display":          firstNonEmpty(p.Display, name),
 			"reasoning_levels": p.ReasoningLevels,
 			"default_effort":   p.DefaultEffort,
-			"enabled":          s.modelEnabled(name),
-			"is_default":       name == s.cfg.DefaultModel,
+			"enabled":          snap.ModelEnabled(name),
+			"is_default":       name == snap.DefaultModel(),
 		}
 		out = append(out, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": out, "total": len(out),
-		"default_model": s.cfg.DefaultModel})
+		"default_model": snap.DefaultModel()})
 }
 
 func firstNonEmpty(vals ...string) string {

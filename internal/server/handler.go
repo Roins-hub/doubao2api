@@ -257,11 +257,9 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		// 2) 业务接口：校验分发密钥
 		tok := bearerToken(r)
 		if k, ok := lookupKey(tok); ok {
-			kid := strings.TrimSpace(k.ID)
-			if kid == "" {
-				kid = "h" + shortHash(k.Key)
-			}
-			next(w, r.WithContext(context.WithValue(r.Context(), ctxKeyID, kid)))
+			ctx := context.WithValue(r.Context(), ctxKeyID, k.ID)
+			ctx = context.WithValue(ctx, ctxKeyScope, apiKeyScopeHash(k.Key))
+			next(w, r.WithContext(ctx))
 			return
 		}
 		keyMu.RLock()
@@ -539,7 +537,11 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		snap = s.modelsSnapshot()
 	}
 	modelKey := snap.ResolveModel(opt.baseModel)
-	convKey := scopedConversationKey(apiKeyFrom(r.Context()), req, raw)
+	scope := apiKeyScopeFrom(r.Context())
+	if scope == "" {
+		scope = apiKeyFrom(r.Context())
+	}
+	convKey := scopedConversationKey(scope, req, raw)
 	st := s.getConv(convKey)
 
 	useAgentBridge := s.shouldUseAgentBridge(req, opt)

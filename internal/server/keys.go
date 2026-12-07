@@ -3,8 +3,9 @@ package server
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -32,7 +33,10 @@ var (
 
 type ctxKeyType string
 
-const ctxKeyID ctxKeyType = "apikey_id"
+const (
+	ctxKeyID    ctxKeyType = "apikey_id"
+	ctxKeyScope ctxKeyType = "apikey_scope"
+)
 
 // keysPath 密钥文件路径。
 func (s *Server) keysPath() string {
@@ -120,9 +124,26 @@ func lookupKey(token string) (APIKey, bool) {
 	return APIKey{}, false
 }
 
-// apiKeyFrom 从请求上下文取当前密钥。
+// apiKeyFrom 从请求上下文取当前密钥管理 ID（用于用量统计与面板管理）。
 func apiKeyFrom(ctx context.Context) string {
 	if v, ok := ctx.Value(ctxKeyID).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// apiKeyScopeHash 返回认证密钥的完整 SHA-256 十六进制指纹，作为独立会话分区值（与管理 ID 解耦，避免重复 ID 碰撞）。
+func apiKeyScopeHash(rawKey string) string {
+	if rawKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(rawKey))
+	return hex.EncodeToString(sum[:])
+}
+
+// apiKeyScopeFrom 从请求上下文取当前认证密钥的独立会话分区值。
+func apiKeyScopeFrom(ctx context.Context) string {
+	if v, ok := ctx.Value(ctxKeyScope).(string); ok {
 		return v
 	}
 	return ""
@@ -170,11 +191,25 @@ func (s *Server) adminCreateKey(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(body.Name) == "" {
 		body.Name = "key-" + randomHex(3)
 	}
+	keyMu.Lock()
+	id := "k" + randomHex(4)
+	for {
+		dup := false
+		for _, ex := range keysDB {
+			if ex.ID == id {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			break
+		}
+		id = "k" + randomHex(4)
+	}
 	k := APIKey{
-		ID: "k" + randomHex(4), Name: body.Name,
+		ID: id, Name: body.Name,
 		Key: "sk-" + randomHex(16), Created: time.Now().Unix(), Enabled: true,
 	}
-	keyMu.Lock()
 	keysDB = append(keysDB, k)
 	keyMu.Unlock()
 	s.saveKeys()

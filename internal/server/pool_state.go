@@ -38,19 +38,19 @@ func (s *Server) loadPoolState() {
 // savePoolState 原子持久化当前号池的冷却与停用状态，避免网关重启后丢失 7 天额度冷却。
 func (s *Server) savePoolState() {
 	path := s.poolStatePath()
+	poolStateFileMu.Lock()
+	defer poolStateFileMu.Unlock()
 	states := s.pool.ExportState()
 	raw, err := json.MarshalIndent(states, "", "  ")
 	if err != nil {
 		return
 	}
-	poolStateFileMu.Lock()
-	defer poolStateFileMu.Unlock()
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0644); err != nil {
+	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
 		return
 	}
 	_ = os.Rename(tmp, path)

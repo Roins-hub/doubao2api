@@ -334,11 +334,15 @@ func (p *Pool) Enable(name string) bool {
 	return true
 }
 
-// NoteSuccess 记录成功（用于观测）。
+// NoteSuccess 记录成功（用于观测）；若账号已停用或处于限流/额度冷却中，不抹除失败计数。
 func (p *Pool) NoteSuccess(name string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byName[name]; ok {
+		now := time.Now()
+		if e.disabled || (now.Before(e.coolUntil) && (e.coolKind == coolQuota || e.coolKind == coolRateLimit)) {
+			return
+		}
 		e.fails = 0
 		if e.coolKind == coolOverload {
 			e.coolUntil = time.Time{}
@@ -347,7 +351,7 @@ func (p *Pool) NoteSuccess(name string) {
 	}
 }
 
-// NoteRateLimit 记录限流：冷却 + 计失败次数。
+// NoteRateLimit 记录限流：冷却 + 计失败次数（绝不缩短已有更长冷却，也不把 coolQuota 降级为 coolRateLimit）。
 func (p *Pool) NoteRateLimit(name string, retryAfter time.Duration) {
 	p.mu.Lock()
 	e, ok := p.byName[name]
@@ -355,18 +359,33 @@ func (p *Pool) NoteRateLimit(name string, retryAfter time.Duration) {
 		p.mu.Unlock()
 		return
 	}
+	now := time.Now()
 	e.fails++
 	d := p.opt.RateLimitCooldown
 	if retryAfter > d {
 		d = retryAfter
 	}
-	e.coolUntil = time.Now().Add(d)
-	e.coolKind = coolRateLimit
+	until := now.Add(d)
+	changed := false
+	if now.Before(e.coolUntil) && e.coolKind == coolQuota {
+		if until.After(e.coolUntil) {
+			e.coolUntil = until
+			changed = true
+		}
+	} else {
+		if until.After(e.coolUntil) {
+			e.coolUntil = until
+		}
+		e.coolKind = coolRateLimit
+		changed = true
+	}
 	p.mu.Unlock()
-	p.notifyChange()
+	if changed {
+		p.notifyChange()
+	}
 }
 
-// NoteQuotaExhausted 记录账号额度耗尽：按恢复时间冷却并记录原因，便于面板展示且支持人工一键恢复。
+// NoteQuotaExhausted 记录账号额度耗尽：按恢复时间冷却并记录原因（不缩短已有更长冷却）。
 func (p *Pool) NoteQuotaExhausted(name string, cooldown time.Duration, reason string) {
 	p.mu.Lock()
 	e, ok := p.byName[name]
@@ -374,11 +393,15 @@ func (p *Pool) NoteQuotaExhausted(name string, cooldown time.Duration, reason st
 		p.mu.Unlock()
 		return
 	}
+	now := time.Now()
 	e.fails++
 	if cooldown <= 0 {
 		cooldown = 6 * time.Hour
 	}
-	e.coolUntil = time.Now().Add(cooldown)
+	until := now.Add(cooldown)
+	if until.After(e.coolUntil) {
+		e.coolUntil = until
+	}
 	e.coolKind = coolQuota
 	if reason != "" {
 		e.reason = reason
@@ -387,7 +410,7 @@ func (p *Pool) NoteQuotaExhausted(name string, cooldown time.Duration, reason st
 	p.notifyChange()
 }
 
-// NoteOverload 记录 5xx/过载：短冷却。
+// NoteOverload 记录 5xx/过载：短冷却（绝不覆盖/缩短正在生效的 coolQuota 或 coolRateLimit）。
 func (p *Pool) NoteOverload(name string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -395,8 +418,15 @@ func (p *Pool) NoteOverload(name string) {
 	if !ok {
 		return
 	}
+	now := time.Now()
 	e.fails++
-	e.coolUntil = time.Now().Add(p.opt.OverloadCooldown)
+	if now.Before(e.coolUntil) && (e.coolKind == coolQuota || e.coolKind == coolRateLimit) {
+		return
+	}
+	until := now.Add(p.opt.OverloadCooldown)
+	if until.After(e.coolUntil) {
+		e.coolUntil = until
+	}
 	e.coolKind = coolOverload
 }
 

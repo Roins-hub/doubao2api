@@ -437,9 +437,8 @@ func repairToolJSON(s string) string {
 					i++
 				}
 			default:
+				// 只把非法单反斜杠补成双反斜杠，不吞掉 next，让下一次循环按正常规则转义控制字符（如 \n/\r/\t）
 				b.WriteString(`\\`)
-				b.WriteByte(next)
-				i++
 			}
 			continue
 		}
@@ -562,6 +561,9 @@ func normalizeJSONArgs(raw json.RawMessage) json.RawMessage {
 		}
 		var obj map[string]any
 		if json.Unmarshal([]byte(str), &obj) == nil || json.Unmarshal([]byte(repairToolJSON(str)), &obj) == nil {
+			if obj == nil {
+				return json.RawMessage(`{}`)
+			}
 			b, _ := json.Marshal(obj)
 			return b
 		}

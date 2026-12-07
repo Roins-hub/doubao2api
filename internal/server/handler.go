@@ -49,8 +49,9 @@ type Server struct {
 	accs      map[string]config.Account
 
 	modelSnap           atomic.Pointer[modelSnapshot] // 不可变模型配置快照，无锁原子发布/读取
-	mu                  sync.Mutex                    // 保护 accs / fromFile / convs
-	proxyMu             sync.Mutex // 保护全局/按号代理客户端池
+	mu                  sync.Mutex                    // 保护 accs / fromFile
+	convMu              sync.Mutex                    // 保护 convs（与账号锁解耦，避免大表清理阻塞账号读）
+	proxyMu             sync.Mutex                    // 保护全局/按号代理客户端池
 	proxyHTTP           map[string]*http.Client
 	proxyStream         map[string]*http.Client
 	fromFile            map[string]bool
@@ -234,23 +235,36 @@ func (s *Server) notFound(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// 1) 管理接口：面板与网关同机，只允许回环地址访问（人到面板有 Basic Auth）
+		// 1) 管理接口：
+		//    - 若显式配置了 admin_token，所有来源（含本机回环）均必须校验令牌（防同机反代绕过）；
+		//    - 未配置 admin_token 时，仅允许无代理转发头（X-Forwarded-For / X-Real-IP / Forwarded / CF-Connecting-IP）的直连本机回环访问。
 		if strings.HasPrefix(r.URL.Path, "/admin/") {
-			host, _, err := net.SplitHostPort(r.RemoteAddr)
-			if err == nil {
-				ip := net.ParseIP(host)
-				if ip != nil && ip.IsLoopback() {
+			if s.cfg.AdminToken != "" {
+				tok := bearerToken(r)
+				gotSum := sha256.Sum256([]byte(tok))
+				wantSum := sha256.Sum256([]byte(s.cfg.AdminToken))
+				if subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1 {
 					next(w, r)
 					return
 				}
-			}
-			// 远程管理：允许显式配置的 admin token（可选）
-			tok := bearerToken(r)
-			if s.cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.AdminToken)) == 1 {
-				next(w, r)
+				writeErr(w, http.StatusForbidden, "管理接口需要有效的 admin_token", "admin_token_required", "permission_error")
 				return
 			}
-			writeErr(w, http.StatusForbidden, "管理接口仅限本机访问", "admin_local_only", "permission_error")
+			hasProxyHdr := r.Header.Get("X-Forwarded-For") != "" ||
+				r.Header.Get("X-Real-IP") != "" ||
+				r.Header.Get("Forwarded") != "" ||
+				r.Header.Get("CF-Connecting-IP") != ""
+			if !hasProxyHdr {
+				host, _, err := net.SplitHostPort(r.RemoteAddr)
+				if err == nil {
+					ip := net.ParseIP(host)
+					if ip != nil && ip.IsLoopback() {
+						next(w, r)
+						return
+					}
+				}
+			}
+			writeErr(w, http.StatusForbidden, "管理接口仅限本机直连访问或配置 admin_token", "admin_local_only", "permission_error")
 			return
 		}
 
@@ -501,6 +515,14 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error(), "bad_json", "invalid_request_error")
 		return
 	}
+	if req.MaxTokens < 0 || req.MaxCompletionTokens < 0 {
+		writeErr(w, http.StatusBadRequest, "max_tokens / max_completion_tokens 不能为负数", "bad_request", "invalid_request_error")
+		return
+	}
+	effMaxTokens := req.MaxCompletionTokens
+	if effMaxTokens == 0 {
+		effMaxTokens = req.MaxTokens
+	}
 	snap := s.modelsSnapshot()
 	mod := snap.ParseModelModifiers(req.Model, s.cfg.ReasoningMode)
 	if !snap.ModelEnabled(mod.baseModel) {
@@ -521,6 +543,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		baseModel:    mod.baseModel,
 		effort:       effort,
 		thinkTag:     mod.thinkTag,
+		maxTokens:    effMaxTokens,
 		promptTokens: estimatePromptTokens(req.Messages),
 		includeUsage: req.StreamOpts != nil && req.StreamOpts.IncludeUsage,
 		tools:        doubao.ConvertOpenAITools(req.Tools),
@@ -553,21 +576,31 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		return
 	}
 
-	// 若消息中包含图片，先做一次性解码/下载与格式校验（使用绑定已校验公网 IP 拨号的独立客户端，失败直接返 400）
+	// 若消息中包含图片，优先仅准备本轮新增图片；
+	// 复用已有上游会话（st.ConversationID != ""）时不提前拉取全部历史图片，避免多轮累计 >10 张或旧外链过期误报 400；
+	// 仅在新建会话或切号建新会话时才按需准备历史图片（超上限时保留最新 MaxImagesPerRequest 张）。
 	allImgRefs := doubao.ExtractImageRefs(req.Messages, false)
 	lastImgRefs := doubao.ExtractImageRefs(req.Messages, true)
 	var allImgInputs, lastImgInputs []doubao.ImageInput
-	if len(allImgRefs) > 0 {
-		allImgInputs, err = doubao.PrepareImageInputs(r.Context(), s.imageHTTP, allImgRefs)
+	allImgsPrepared := false
+	if len(lastImgRefs) > 0 {
+		lastImgInputs, err = doubao.PrepareImageInputs(r.Context(), s.imageHTTP, lastImgRefs)
 		if err != nil {
 			replyErr(w, r, http.StatusBadRequest, err.Error(), "invalid_image", "invalid_request_error")
 			return
 		}
 		if len(lastImgRefs) == len(allImgRefs) {
-			lastImgInputs = allImgInputs
-		} else if len(lastImgRefs) > 0 {
-			lastImgInputs = allImgInputs[len(allImgInputs)-len(lastImgRefs):]
+			allImgInputs = lastImgInputs
+			allImgsPrepared = true
 		}
+	}
+	if st.ConversationID == "" && len(allImgRefs) > 0 && !allImgsPrepared {
+		allImgInputs, err = doubao.PrepareImageInputs(r.Context(), s.imageHTTP, allImgRefs)
+		if err != nil {
+			replyErr(w, r, http.StatusBadRequest, err.Error(), "invalid_image", "invalid_request_error")
+			return
+		}
+		allImgsPrepared = true
 	}
 
 	large := s.cfg.Pool.LargeRequestBytes > 0 && len(probeBody) >= s.cfg.Pool.LargeRequestBytes
@@ -641,9 +674,22 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		uk := newUUID()
 
 		var uploadedImgs []doubao.UploadedImage
-		imgsToUpload := allImgInputs
-		if convID != "" {
-			imgsToUpload = lastImgInputs
+		imgsToUpload := lastImgInputs
+		if convID == "" && len(allImgRefs) > 0 {
+			if !allImgsPrepared {
+				refs := allImgRefs
+				if len(refs) > doubao.MaxImagesPerRequest {
+					refs = refs[len(refs)-doubao.MaxImagesPerRequest:]
+				}
+				allImgInputs, err = doubao.PrepareImageInputs(r.Context(), s.imageHTTP, refs)
+				if err != nil {
+					// 切号重建会话时若历史旧图链接失效，降级为仅携带本轮图片（若本轮无图则继续纯文本压平历史）
+					logf("history_image_fallback acct=%s err=%v", acct.Name, err)
+					allImgInputs = lastImgInputs
+				}
+				allImgsPrepared = true
+			}
+			imgsToUpload = allImgInputs
 		}
 		if len(imgsToUpload) > 0 {
 			uploadedImgs, err = s.uploadImagesForAccount(r.Context(), acct, imgsToUpload)
@@ -785,11 +831,17 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.Cha
 		return s.forwardAgentWithTools(w, r, req, body, acct, convKey, uk, opt)
 	}
 
-	resp, st, retry, errMsg := s.doUpstreamPost(r.Context(), w, r, body, acct)
+	ctx, cancel := context.WithCancel(r.Context())
+	resp, st, retry, errMsg := s.doUpstreamPost(ctx, w, r, body, acct)
 	if resp == nil {
+		cancel()
 		return st, retry, errMsg
 	}
-	defer resp.Body.Close()
+	// 先 cancel() 再 Close()，避免提前截断（如 max_tokens / max_output_tokens）或写失败时 HTTP/1.1 Close 阻塞
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
 
 	streamBody, quotaMsg := peekStreamForQuota(resp.Body)
 	if quotaMsg != "" {
@@ -870,10 +922,14 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 	defer close(stopSink)
 
 	sk := &sink{ch: make(chan ev, 64), done: stopSink}
+	var pumpErr error
 	go func() {
 		defer close(sk.ch)
 		if err := doubao.Pump(body, sk); err != nil && err != io.EOF {
-			logf("pump_error acct=%s err=%v", acct, err)
+			pumpErr = err
+			if r.Context().Err() == nil {
+				logf("pump_error acct=%s err=%v", acct, err)
+			}
 		}
 	}()
 
@@ -885,12 +941,30 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 
 	wrote := false
 	sawRawText := false
+	sawFinish := false
 	thinkOpened := false
 	finishReason := "stop"
+	maxRunes := maxRunesForTokens(opt.maxTokens)
+	usedRunes := 0
+	hitMaxTokens := false
 	var emittedText, emittedReason strings.Builder
 	var toolFilter *doubao.ToolStreamFilter
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
 		toolFilter = doubao.NewToolStreamFilter(opt.tools, "call_")
+	}
+
+	applyBudget := func(chunk string) (string, bool) {
+		if maxRunes <= 0 {
+			usedRunes += utf8.RuneCountInString(chunk)
+			return chunk, false
+		}
+		rem := maxRunes - usedRunes
+		if rem <= 0 {
+			return "", true
+		}
+		part, used, cut := takeRunes(chunk, rem)
+		usedRunes += used
+		return part, cut
 	}
 
 	closeThink := func() {
@@ -902,7 +976,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 
 	writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"role": "assistant", "content": ""}, nil, nil)
 
-	for {
+	for !hitMaxTokens {
 		select {
 		case <-r.Context().Done():
 			logf("client_gone acct=%s elapsed=%s", acct, time.Since(opt.started).Round(time.Millisecond))
@@ -916,59 +990,31 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 			}
 		case e, ok := <-sk.ch:
 			if !ok {
-				closeThink()
-				var toolCalls []doubao.ParsedToolCall
-				if toolFilter != nil {
-					rem, calls := toolFilter.Flush()
-					if rem != "" {
-						wrote = true
-						emittedText.WriteString(rem)
-						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": rem}, nil, nil)
-					}
-					toolCalls = calls
+				if r.Context().Err() != nil {
+					logf("client_gone acct=%s elapsed=%s", acct, time.Since(opt.started).Round(time.Millisecond))
+					return 0, false
 				}
-				fullText := emittedText.String()
-				if len(toolCalls) > 0 {
-					for idx, tc := range toolCalls {
-						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{
-							"tool_calls": []any{map[string]any{
-								"index": idx,
-								"id":    tc.ID,
-								"type":  "function",
-								"function": map[string]any{
-									"name":      tc.Name,
-									"arguments": string(tc.Arguments),
-								},
-							}},
-						}, nil, nil)
+				if pumpErr != nil || !sawFinish {
+					errMsg := "上游流未收到结束事件即关闭 (unexpected EOF)"
+					if pumpErr != nil {
+						errMsg = "上游流式传输中断: " + pumpErr.Error()
+					} else {
+						logf("pump_eof_without_finish acct=%s proto=openai stream=true", acct)
 					}
-					finishReason = "tool_calls"
-				} else if !wrote && fullText == "" {
-					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "(空响应)"}, nil, nil)
-				}
-				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{}, &finishReason, nil)
-				if opt.includeUsage {
-					compTok := estimateTokens(fullText + emittedReason.String() + toolCallsPayloadText(toolCalls))
-					writeOpenAIChunk(w, fl, id, created, opt.displayModel, nil, nil, map[string]any{
-						"prompt_tokens":     opt.promptTokens,
-						"completion_tokens": compTok,
-						"total_tokens":      opt.promptTokens + compTok,
+					errChunk, _ := json.Marshal(map[string]any{
+						"error": map[string]any{"message": errMsg, "type": "api_error", "code": "upstream_stream_error"},
 					})
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", errChunk)
+					if fl != nil {
+						fl.Flush()
+					}
+					chars := utf8.RuneCountInString(emittedText.String())
+					latMs := int(time.Since(opt.started) / time.Millisecond)
+					s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusBadGateway, latMs)
+					s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusBadGateway, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path, Error: errMsg})
+					return http.StatusBadGateway, false
 				}
-				_, _ = io.WriteString(w, "data: [DONE]\n\n")
-				if fl != nil {
-					fl.Flush()
-				}
-				chars := utf8.RuneCountInString(fullText)
-				if chars == 0 && len(toolCalls) == 0 {
-					s.deleteConv(convKey)
-				}
-				s.checkPostStreamQuota(acct, convKey, fullText)
-				logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
-				latMs := int(time.Since(opt.started) / time.Millisecond)
-				s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
-				s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
-				return http.StatusOK, false
+				goto streamDone
 			}
 			switch e.kind {
 			case evText:
@@ -979,41 +1025,143 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 				if toolFilter != nil {
 					chunk = toolFilter.Feed(chunk)
 				}
-				if chunk != "" {
+				part, cut := applyBudget(chunk)
+				if part != "" {
 					closeThink()
 					wrote = true
-					emittedText.WriteString(chunk)
-					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": chunk}, nil, nil)
+					emittedText.WriteString(part)
+					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": part}, nil, nil)
+				}
+				if cut {
+					hitMaxTokens = true
 				}
 			case evReason:
-				emittedReason.WriteString(e.text)
-				if opt.thinkTag {
-					if !thinkOpened {
-						thinkOpened = true
-						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "<think>\n"}, nil, nil)
+				part, cut := applyBudget(e.text)
+				if part != "" {
+					emittedReason.WriteString(part)
+					if opt.thinkTag {
+						if !thinkOpened {
+							thinkOpened = true
+							writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "<think>\n"}, nil, nil)
+						}
+						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": part}, nil, nil)
+					} else {
+						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"reasoning_content": part}, nil, nil)
 					}
-					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": e.text}, nil, nil)
-				} else {
-					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"reasoning_content": e.text}, nil, nil)
+				}
+				if cut {
+					hitMaxTokens = true
 				}
 			case evConv:
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
+				sawFinish = true
 				if e.brief != "" && !wrote && !sawRawText {
 					chunk := e.brief
 					if toolFilter != nil {
 						chunk = toolFilter.Feed(chunk)
 					}
-					if chunk != "" {
+					part, cut := applyBudget(chunk)
+					if part != "" {
 						closeThink()
 						wrote = true
-						emittedText.WriteString(chunk)
-						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": chunk}, nil, nil)
+						emittedText.WriteString(part)
+						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": part}, nil, nil)
+					}
+					if cut {
+						hitMaxTokens = true
 					}
 				}
 			}
 		}
 	}
+
+streamDone:
+	closeThink()
+	var rawToolCalls []doubao.ParsedToolCall
+	var toolCalls []doubao.ParsedToolCall
+	if toolFilter != nil && !hitMaxTokens {
+		rem, calls := toolFilter.Flush()
+		if rem != "" {
+			part, cut := applyBudget(rem)
+			if part != "" {
+				wrote = true
+				emittedText.WriteString(part)
+				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": part}, nil, nil)
+			}
+			if cut {
+				hitMaxTokens = true
+			}
+		}
+		rawToolCalls = calls
+		if hitMaxTokens {
+			toolCalls = nil
+		} else {
+			var tcCut bool
+			toolCalls, usedRunes, tcCut = filterToolCallsByBudget(calls, maxRunes, usedRunes)
+			if tcCut {
+				hitMaxTokens = true
+			}
+		}
+	}
+	fullText := emittedText.String()
+	reasonStr := emittedReason.String()
+	if len(toolCalls) > 0 {
+		for idx, tc := range toolCalls {
+			writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{
+				"tool_calls": []any{map[string]any{
+					"index": idx,
+					"id":    tc.ID,
+					"type":  "function",
+					"function": map[string]any{
+						"name":      tc.Name,
+						"arguments": string(tc.Arguments),
+					},
+				}},
+			}, nil, nil)
+		}
+	} else if !wrote && fullText == "" && reasonStr == "" && !hitMaxTokens {
+		writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "(空响应)"}, nil, nil)
+	}
+	if hitMaxTokens {
+		finishReason = "length"
+	} else if len(toolCalls) > 0 {
+		finishReason = "tool_calls"
+	}
+	writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{}, &finishReason, nil)
+	if opt.includeUsage {
+		compTok := estimateTokens(fullText + reasonStr + toolCallsPayloadText(toolCalls))
+		if hitMaxTokens && opt.maxTokens > 0 {
+			if att := estimateTokens(fullText + reasonStr + toolCallsPayloadText(rawToolCalls)); att > compTok {
+				compTok = att
+			}
+			if compTok > opt.maxTokens {
+				compTok = opt.maxTokens
+			}
+		}
+		writeOpenAIChunk(w, fl, id, created, opt.displayModel, nil, nil, map[string]any{
+			"prompt_tokens":     opt.promptTokens,
+			"completion_tokens": compTok,
+			"total_tokens":      opt.promptTokens + compTok,
+		})
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if fl != nil {
+		fl.Flush()
+	}
+	chars := utf8.RuneCountInString(fullText)
+	if chars == 0 && len(toolCalls) == 0 && reasonStr == "" && !hitMaxTokens {
+		s.deleteConv(convKey)
+	}
+	postQuota := s.checkPostStreamQuota(acct, convKey, fullText)
+	logf("ok acct=%s model=%s stream=true finish=%s latency=%s chars=%d", acct, opt.displayModel, finishReason, time.Since(opt.started).Round(time.Millisecond), chars)
+	latMs := int(time.Since(opt.started) / time.Millisecond)
+	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
+	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	if postQuota {
+		return 0, false
+	}
+	return http.StatusOK, false
 }
 
 // wholeOut 非流式输出（保留 SSE_ACK 会话复用、输出 reasoning_content / <think> 与估算 usage）。
@@ -1052,20 +1200,50 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 	if rawText == "" {
 		rawText = briefFallback
 	}
-	text := rawText
-	reasoning := sk.reason.String()
-	if text == "" && reasoning == "" {
+	rawReason := sk.reason.String()
+	if rawText == "" && rawReason == "" {
 		writeErr(w, http.StatusBadGateway, "上游没有返回内容", "empty_response", "api_error")
 		return http.StatusBadGateway, false
 	}
-	finishReason := "stop"
-	var toolCalls []doubao.ParsedToolCall
+	text := rawText
+	var rawCalls []doubao.ParsedToolCall
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
-		text, toolCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
+		text, rawCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
+	}
+	extractedText := text
+	reasoning := rawReason
+	toolCalls := rawCalls
+	finishReason := "stop"
+	if maxRunes := maxRunesForTokens(opt.maxTokens); maxRunes > 0 {
+		rem := maxRunes
+		rPart, rUsed, rCut := takeRunes(reasoning, rem)
+		reasoning = rPart
+		rem -= rUsed
+		if rCut {
+			text = ""
+			toolCalls = nil
+			finishReason = "length"
+		} else {
+			tPart, tUsed, tCut := takeRunes(text, rem)
+			text = tPart
+			rem -= tUsed
+			if tCut {
+				toolCalls = nil
+				finishReason = "length"
+			} else if len(rawCalls) > 0 {
+				var tcCut bool
+				toolCalls, _, tcCut = filterToolCallsByBudget(rawCalls, maxRunes, maxRunes-rem)
+				if tcCut {
+					finishReason = "length"
+				}
+			}
+		}
 	}
 	msg := map[string]any{"role": "assistant", "content": text}
 	if len(toolCalls) > 0 {
-		finishReason = "tool_calls"
+		if finishReason != "length" {
+			finishReason = "tool_calls"
+		}
 		if text == "" {
 			msg["content"] = nil
 		}
@@ -1090,6 +1268,14 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 		}
 	}
 	compTok := estimateTokens(text + reasoning + toolCallsPayloadText(toolCalls))
+	if finishReason == "length" && opt.maxTokens > 0 {
+		if att := estimateTokens(extractedText + rawReason + toolCallsPayloadText(rawCalls)); att > compTok {
+			compTok = att
+		}
+		if compTok > opt.maxTokens {
+			compTok = opt.maxTokens
+		}
+	}
 	resp := map[string]any{
 		"id":                 "chatcmpl-" + shortHash(convKey+newUUID()),
 		"object":             "chat.completion",
@@ -1112,11 +1298,14 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 	}
 	writeJSON(w, http.StatusOK, resp)
 	chars := utf8.RuneCountInString(text)
-	s.checkPostStreamQuota(acct, convKey, rawText)
+	postQuota := s.checkPostStreamQuota(acct, convKey, rawText)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
-	logf("ok acct=%s model=%s stream=false latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
+	logf("ok acct=%s model=%s stream=false finish=%s latency=%s chars=%d", acct, opt.displayModel, finishReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	if postQuota {
+		return 0, false
+	}
 	return http.StatusOK, false
 }
 
@@ -1213,13 +1402,13 @@ func (s *Server) pickKey(conv, preferred string, large bool, tried map[string]bo
 	return s.pool.Pick(tried, large)
 }
 
-// 会话状态
+// 会话状态（使用独立 convMu + 硬上限淘汰，防止高并发大表扫描阻塞账号读写）
 func (s *Server) getConv(k string) convState {
 	if k == "" {
 		return convState{}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.convMu.Lock()
+	defer s.convMu.Unlock()
 	st, ok := s.convs[k]
 	if ok && time.Since(st.at) > convTTL {
 		delete(s.convs, k)
@@ -1232,22 +1421,53 @@ func (s *Server) setConv(k, conv, section, account string) {
 	if k == "" || conv == "" {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.convs[k] = convState{ConversationID: conv, SectionID: section, Account: account, at: time.Now()}
-	if len(s.convs) > 5000 {
+	now := time.Now()
+	s.convMu.Lock()
+	defer s.convMu.Unlock()
+	s.convs[k] = convState{ConversationID: conv, SectionID: section, Account: account, at: now}
+	const maxConvs = 5000
+	if len(s.convs) > maxConvs {
 		for key, v := range s.convs {
-			if time.Since(v.at) > time.Hour {
+			if now.Sub(v.at) > time.Hour {
 				delete(s.convs, key)
+			}
+		}
+		// 若 1 小时内活跃会话仍超上限，淘汰最久未更新的条目，确保内存有界
+		if len(s.convs) > maxConvs {
+			type pair struct {
+				k  string
+				at time.Time
+			}
+			all := make([]pair, 0, len(s.convs))
+			for key, v := range s.convs {
+				if key == k {
+					continue
+				}
+				all = append(all, pair{k: key, at: v.at})
+			}
+			// 删除最老的超出部分 + 1000 缓冲，避免每次请求都全表扫描
+			need := len(s.convs) - (maxConvs - 1000)
+			if need > len(all) {
+				need = len(all)
+			}
+			for i := 0; i < need; i++ {
+				minIdx := i
+				for j := i + 1; j < len(all); j++ {
+					if all[j].at.Before(all[minIdx].at) {
+						minIdx = j
+					}
+				}
+				all[i], all[minIdx] = all[minIdx], all[i]
+				delete(s.convs, all[i].k)
 			}
 		}
 	}
 }
 
 func (s *Server) deleteConv(k string) {
-	s.mu.Lock()
+	s.convMu.Lock()
 	delete(s.convs, k)
-	s.mu.Unlock()
+	s.convMu.Unlock()
 }
 
 // ---------- 输出辅助 ----------
@@ -1363,7 +1583,11 @@ func conversationKey(req *doubao.ChatRequest, raw []byte) string {
 	}
 	for _, m := range req.Messages {
 		if m.Role == "user" {
-			sum := sha256.Sum256([]byte(m.Text()))
+			basis := []byte(m.Text())
+			if len(basis) == 0 && len(m.Content) > 0 {
+				basis = m.Content
+			}
+			sum := sha256.Sum256(basis)
 			return "h:" + hex.EncodeToString(sum[:12])
 		}
 	}

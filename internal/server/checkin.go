@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"doubao2api/internal/config"
 )
 
 // checkinResult 单个账号的签到结果。
@@ -31,8 +34,9 @@ var (
 //
 // 接口：POST /alice/ug/campaign/landing/checkin
 // 报文：{"scene": "<scene>", "biz_params": {}}   ← biz_params 必须是对象，传字符串会 400
-func (s *Server) doCheckin(name, cookie, dev string) checkinResult {
-	if acct, ok := s.account(name); ok && acct.LocalAppID == "497858" {
+func (s *Server) doCheckin(ctx context.Context, acct config.Account) checkinResult {
+	name, cookie, dev := acct.Name, acct.Cookie, acct.DeviceID
+	if acct.LocalAppID == "497858" {
 		return checkinResult{
 			Name:    name,
 			Status:  "no_campaign",
@@ -66,7 +70,9 @@ func (s *Server) doCheckin(name, cookie, dev string) checkinResult {
 		scene = "pc_incentive_task_mvp_v3" // 实测：工作模式「每日签到」活动
 	}
 	body, _ := json.Marshal(map[string]any{"scene": scene})
-	req, err := http.NewRequest(http.MethodPost, u.String(), bytes.NewReader(body))
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, u.String(), bytes.NewReader(body))
 	if err != nil {
 		res.Status, res.Message = "error", err.Error()
 		return res
@@ -80,8 +86,7 @@ func (s *Server) doCheckin(name, cookie, dev string) checkinResult {
 		req.Header.Set("X-Tt-Passport-Csrf-Token", csrf)
 	}
 
-	acctObj, _ := s.account(name)
-	resp, err := s.httpClientFor(acctObj).Do(req)
+	resp, err := s.httpClientFor(acct).Do(req)
 	if err != nil {
 		res.Status, res.Message = "error", err.Error()
 		return res
@@ -153,23 +158,28 @@ func extractReward(data json.RawMessage) string {
 }
 
 // runCheckinAll 对所有账号执行签到并记录。
-func (s *Server) runCheckinAll(only string) []checkinResult {
-	type acct struct{ name, cookie, dev string }
-	var list []acct
+func (s *Server) runCheckinAll(ctx context.Context, only string) []checkinResult {
+	var list []config.Account
 	s.mu.Lock()
 	for n, a := range s.accs {
 		if only != "" && n != only {
 			continue
 		}
-		list = append(list, acct{n, a.Cookie, a.DeviceID})
+		if a.Name == "" {
+			a.Name = n
+		}
+		list = append(list, a)
 	}
 	s.mu.Unlock()
 
 	out := make([]checkinResult, 0, len(list))
 	for _, a := range list {
-		r := s.doCheckin(a.name, a.cookie, a.dev)
+		if ctx.Err() != nil {
+			break
+		}
+		r := s.doCheckin(ctx, a)
 		checkinMu.Lock()
-		lastCheckin[a.name] = r
+		lastCheckin[a.Name] = r
 		checkinMu.Unlock()
 		s.appendCheckinLog(r)
 		logf("checkin acct=%s status=%s msg=%s", r.Name, r.Status, r.Message)
@@ -205,14 +215,14 @@ func (s *Server) checkinLoop() {
 			next = next.Add(24 * time.Hour)
 		}
 		time.Sleep(time.Until(next))
-		res := s.runCheckinAll("")
+		res := s.runCheckinAll(context.Background(), "")
 		logf("checkin_daily done accounts=%d", len(res))
 	}
 }
 
 // adminCheckin 手动触发签到：?name= 指定单个账号，缺省全部。
 func (s *Server) adminCheckin(w http.ResponseWriter, r *http.Request) {
-	res := s.runCheckinAll(r.URL.Query().Get("name"))
+	res := s.runCheckinAll(r.Context(), r.URL.Query().Get("name"))
 	writeJSON(w, http.StatusOK, map[string]any{"results": res, "total": len(res)})
 }
 

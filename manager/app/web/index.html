@@ -1136,10 +1136,11 @@ button.atm-opt.selected .atm-opt-check{opacity:1}
               <select id="t-effort" style="width:92px">
                 <option value="">默认</option>
                 <option value="0">关闭</option>
-                <option value="1">低</option>
-                <option value="2">中</option>
-                <option value="3">高</option>
-                <option value="4" selected>最高</option>
+                <option value="low">低</option>
+                <option value="medium">中</option>
+                <option value="high">高</option>
+                <option value="xhigh">极高</option>
+                <option value="max" selected>最高</option>
               </select>
             </div>
             <div class="ctrl">
@@ -1488,7 +1489,8 @@ function setAccMode(mode) {
 }
 
 function resetAccForm() {
-  ['#f-name', '#f-device', '#f-web', '#f-note', '#f-cookie'].forEach(s => { $(s).value = ''; });
+  ['#f-name', '#f-device', '#f-web', '#f-note', '#f-cookie', '#f-proxy'].forEach(s => { if ($(s)) $(s).value = ''; });
+  if ($('#f-priority')) $('#f-priority').value = '10';
 }
 
 function cleanCookie(raw) {
@@ -1501,7 +1503,15 @@ function maskProxyStr(s) {
   try {
     const u = new URL(s);
     return u.protocol + '//' + (u.username ? '***@' : '') + u.host;
-  } catch { return s; }
+  } catch {
+    const idx = s.indexOf('://');
+    if (idx > 0) {
+      const rest = s.slice(idx + 3);
+      const at = rest.lastIndexOf('@');
+      if (at >= 0) return s.slice(0, idx + 3) + '***@' + rest.slice(at + 1);
+    }
+    return '<invalid-proxy>';
+  }
 }
 
 
@@ -2076,7 +2086,7 @@ $('#t-accounts').addEventListener('click', async e => {
   const act = btn.dataset.act, name = btn.dataset.name;
   if (act === 'edit-acc') {
     const acc = cachedAccounts.find(x => x.name === name);
-    setAccMode('cookie');
+    switchAccMode('cookie');
     $('#f-name').value = acc?.name || name;
     $('#f-device').value = acc?.device_id || '';
     $('#f-web').value = acc?.web_id || '';
@@ -2156,7 +2166,7 @@ async function qrStart() {
     $('#qrtext').textContent = '请使用豆包 App 扫描左侧二维码并在手机端点击确认。';
   } else {
     $('#qr-badge').innerHTML = '<span class="pill blue"><span class="dot"></span>二维码链接</span>';
-    $('#qrtext').innerHTML = '二维码链接（可在手机上直接打开，用于排查）：<a href="' + (r.qrcode_url || '#') + '" target="_blank" rel="noreferrer" style="word-break:break-all">' + (r.qrcode_url || '-') + '</a>';
+    $('#qrtext').textContent = '二维码链接（可在手机上直接打开，用于排查）：' + (r.qrcode_url || '-');
   }
   if (qrTimer) clearInterval(qrTimer);
   qrTimer = setInterval(qrPoll, 2000);
@@ -2487,7 +2497,7 @@ $('#t-models').addEventListener('click', async e => {
       if (r && r.ok) {
         toast(nextEnabled ? `已恢复模型 ${mid}，API 现可正常调用` : `已移除模型 ${mid}，API 与客户端将不再显示或允许调用`);
         await loadModelsAdmin();
-        if (typeof loadChatModels === 'function') loadChatModels();
+        if (typeof loadModels === 'function') loadModels();
       } else {
         toast(r?.error?.message || r?.detail || '操作失败', 'err');
       }
@@ -2518,19 +2528,20 @@ async function testModel(name) {
 }
 
 async function testAllModels() {
-  if (!cachedModels.length) return;
+  const targets = cachedModels.filter(m => m.enabled !== false);
+  if (!targets.length) { toast('没有可测试的已启用模型', 'warn'); return; }
   const btn = $('#btn-test-all');
   btn.disabled = true;
   let okN = 0;
-  for (let i = 0; i < cachedModels.length; i++) {
-    const m = cachedModels[i];
-    btn.textContent = `测试中 (${i + 1}/${cachedModels.length})…`;
+  for (let i = 0; i < targets.length; i++) {
+    const m = targets[i];
+    btn.textContent = `测试中 (${i + 1}/${targets.length})…`;
     const r = await testModel(m.id);
     if (r && r.ok) okN++;
   }
   btn.disabled = false;
   btn.textContent = '全部连通性测试';
-  toast(`全部模型测试完成：${okN} / ${cachedModels.length} 可用`);
+  toast(`全部已启用模型测试完成：${okN} / ${targets.length} 可用`);
 }
 
 /* ---------- 6. 请求日志 ---------- */
@@ -2693,8 +2704,9 @@ function renderMarkdown(src) {
   }
   closeLists(); flushTable();
 
-  html = html.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idx) => {
+  html = html.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (m, idx) => {
     const b = blocks[Number(idx)];
+    if (!b) return m;
     const encoded = encodeURIComponent(b.code);
     return `<div class="code-wrap"><div class="code-head"><span>${esc(b.lang)}</span><button type="button" data-copy-code="${encoded}">复制代码</button></div><pre><code>${esc(b.code)}</code></pre></div>`;
   });
@@ -2956,7 +2968,7 @@ async function loadSettings() {
   $('#settings-cards').innerHTML = `
     <div class="kv-item">
       <div class="k">对外接入地址（自动适配当前 URL）</div>
-      <div class="v mono copyable" onclick="copyText('${esc(pubUrl + '/v1')}')" title="点击复制 Base URL">${esc(pubUrl + '/v1')}</div>
+      <div class="v mono copyable" data-copy-val="${esc(pubUrl + '/v1')}" title="点击复制 Base URL">${esc(pubUrl + '/v1')}</div>
     </div>
     <div class="kv-item">
       <div class="k">内部网关地址（GW_BASE）</div>
@@ -2970,6 +2982,14 @@ async function loadSettings() {
       <div class="k">面板数据库路径（DB_PATH）</div>
       <div class="v mono">${esc(d.db_path || '—')}</div>
     </div>`;
+  const sc = $('#settings-cards');
+  if (sc && !sc.dataset.copyBound) {
+    sc.dataset.copyBound = '1';
+    sc.addEventListener('click', ev => {
+      const el = ev.target.closest('[data-copy-val]');
+      if (el) copyText(el.dataset.copyVal);
+    });
+  }
   renderSnippet();
 }
 

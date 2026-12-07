@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"doubao2api/internal/config"
 )
 
 // quotaGroup 一个额度窗口（如「活动赠送额度」）。
@@ -34,19 +36,26 @@ type quotaResult struct {
 func (s *Server) adminQuota(w http.ResponseWriter, r *http.Request) {
 	wantName := r.URL.Query().Get("name")
 
-	var name, cookie, dev string
+	var acctQ config.Account
 	s.mu.Lock()
 	if wantName != "" {
 		if a, ok := s.accs[wantName]; ok {
-			name, cookie, dev = a.Name, a.Cookie, a.DeviceID
+			acctQ = a
+			if acctQ.Name == "" {
+				acctQ.Name = wantName
+			}
 		}
 	} else {
 		for n, a := range s.accs {
-			name, cookie, dev = n, a.Cookie, a.DeviceID
+			acctQ = a
+			if acctQ.Name == "" {
+				acctQ.Name = n
+			}
 			break
 		}
 	}
 	s.mu.Unlock()
+	name, cookie, dev := acctQ.Name, acctQ.Cookie, acctQ.DeviceID
 
 	if cookie == "" {
 		writeJSON(w, http.StatusOK, quotaResult{Error: "没有可用账号"})
@@ -79,7 +88,6 @@ func (s *Server) adminQuota(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
 	req.Header.Set("Cookie", cookie)
 
-	acctQ, _ := s.account(name)
 	resp, err := s.httpClientFor(acctQ).Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusOK, quotaResult{Account: name, Error: err.Error()})

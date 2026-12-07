@@ -425,6 +425,10 @@ def models_toggle(model_id: str, body: ModelToggleIn):
         raise HTTPException(500, f"读写配置失败: {exc}")
 
     reload_res = core.gw_json("POST", "/admin/reload-models")
+    if isinstance(reload_res, dict) and reload_res.get("error"):
+        err = reload_res["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise HTTPException(502, f"配置已写入但网关重载模型失败：{msg}")
     return {
         "ok": True,
         "id": mid,

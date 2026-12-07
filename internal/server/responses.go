@@ -76,9 +76,34 @@ func parseResponsesInput(instructions string, raw json.RawMessage) ([]doubao.Msg
 		}
 		if itType == "function_call_output" {
 			var outStr string
-			if json.Unmarshal(it.Output, &outStr) != nil {
-				outStr = strings.TrimSpace(string(it.Output))
+			if json.Unmarshal(it.Output, &outStr) == nil {
+				b, _ := json.Marshal(outStr)
+				msgs = append(msgs, doubao.Msg{Role: "tool", Name: it.Name, ToolCallID: it.CallID, Content: b})
+				continue
 			}
+			var parts []map[string]any
+			if json.Unmarshal(it.Output, &parts) == nil && len(parts) > 0 {
+				norm := make([]any, 0, len(parts))
+				for _, p := range parts {
+					pt, _ := p["type"].(string)
+					switch strings.ToLower(strings.TrimSpace(pt)) {
+					case "input_text", "output_text", "text":
+						if t, _ := p["text"].(string); t != "" {
+							norm = append(norm, map[string]any{"type": "text", "text": t})
+						}
+					case "input_image", "image_url":
+						if iu, ok := p["image_url"]; ok && iu != nil {
+							norm = append(norm, map[string]any{"type": "image_url", "image_url": iu})
+						}
+					}
+				}
+				if len(norm) > 0 {
+					b, _ := json.Marshal(norm)
+					msgs = append(msgs, doubao.Msg{Role: "tool", Name: it.Name, ToolCallID: it.CallID, Content: b})
+					continue
+				}
+			}
+			outStr = strings.TrimSpace(string(it.Output))
 			b, _ := json.Marshal(outStr)
 			msgs = append(msgs, doubao.Msg{Role: "tool", Name: it.Name, ToolCallID: it.CallID, Content: b})
 			continue
@@ -241,8 +266,22 @@ func filterToolCallsByBudget(calls []doubao.ParsedToolCall, maxRunes, usedRunes 
 	return kept, usedRunes, false
 }
 
-func buildResponseObject(respID, model, status string, createdAt int64, itemID, text string, inTok, outTok, reasonTok int, calls ...doubao.ParsedToolCall) map[string]any {
+func buildResponseObject(respID, model, status string, createdAt int64, reasonID, reasonText, reasonStatus, itemID, text string, inTok, outTok, reasonTok int, calls ...doubao.ParsedToolCall) map[string]any {
 	output := []any{}
+	if reasonID != "" && reasonText != "" {
+		rs := reasonStatus
+		if rs == "" {
+			rs = "completed"
+		}
+		output = append(output, map[string]any{
+			"id":     reasonID,
+			"type":   "reasoning",
+			"status": rs,
+			"summary": []any{
+				map[string]any{"type": "summary_text", "text": reasonText},
+			},
+		})
+	}
 	if itemID != "" {
 		itemStatus := "in_progress"
 		if status == "completed" || status == "incomplete" {
@@ -334,12 +373,12 @@ func (s *Server) responsesStreamOut(w http.ResponseWriter, r *http.Request, body
 	writeResponsesEvent(w, fl, "response.created", map[string]any{
 		"type":            "response.created",
 		"sequence_number": nextSeq(),
-		"response":        buildResponseObject(respID, opt.displayModel, "in_progress", nowSec, "", "", opt.promptTokens, 0, 0),
+		"response":        buildResponseObject(respID, opt.displayModel, "in_progress", nowSec, "", "", "", "", "", opt.promptTokens, 0, 0),
 	})
 	writeResponsesEvent(w, fl, "response.in_progress", map[string]any{
 		"type":            "response.in_progress",
 		"sequence_number": nextSeq(),
-		"response":        buildResponseObject(respID, opt.displayModel, "in_progress", nowSec, "", "", opt.promptTokens, 0, 0),
+		"response":        buildResponseObject(respID, opt.displayModel, "in_progress", nowSec, "", "", "", "", "", opt.promptTokens, 0, 0),
 	})
 
 	hb := time.Duration(s.cfg.Upstream.HeartbeatSeconds) * time.Second
@@ -385,11 +424,16 @@ func (s *Server) responsesStreamOut(w http.ResponseWriter, r *http.Request, body
 		})
 	}
 
-	closeReason := func() {
+	reasonFinalStatus := "completed"
+	closeReason := func(status string) {
 		if !reasonOpened || reasonClosed {
 			return
 		}
 		reasonClosed = true
+		if status == "" {
+			status = "completed"
+		}
+		reasonFinalStatus = status
 		fullR := emittedReason.String()
 		writeResponsesEvent(w, fl, "response.reasoning_summary_part.done", map[string]any{
 			"type":            "response.reasoning_summary_part.done",
@@ -409,7 +453,7 @@ func (s *Server) responsesStreamOut(w http.ResponseWriter, r *http.Request, body
 			"item": map[string]any{
 				"id":     reasonID,
 				"type":   "reasoning",
-				"status": "completed",
+				"status": status,
 				"summary": []any{
 					map[string]any{"type": "summary_text", "text": fullR},
 				},
@@ -422,7 +466,7 @@ func (s *Server) responsesStreamOut(w http.ResponseWriter, r *http.Request, body
 		if msgOpened {
 			return
 		}
-		closeReason()
+		closeReason("completed")
 		msgOpened = true
 		msgOutIdx = nextOutIdx
 		nextOutIdx++
@@ -625,9 +669,17 @@ loop:
 		}
 	}
 
-	closeReason()
+	if hitMaxTokens && !msgOpened {
+		closeReason("incomplete")
+	} else {
+		closeReason("completed")
+	}
 	fullText := emittedText.String()
 	reasonStr := emittedReason.String()
+	finalReasonID := ""
+	if reasonOpened && reasonStr != "" {
+		finalReasonID = reasonID
+	}
 	finalStatus := "completed"
 	finalEvent := "response.completed"
 	if hitMaxTokens {
@@ -740,18 +792,21 @@ loop:
 	writeResponsesEvent(w, fl, finalEvent, map[string]any{
 		"type":            finalEvent,
 		"sequence_number": nextSeq(),
-		"response":        buildResponseObject(respID, opt.displayModel, finalStatus, nowSec, finalMsgID, fullText, opt.promptTokens, outTok, reasonTok, toolCalls...),
+		"response":        buildResponseObject(respID, opt.displayModel, finalStatus, nowSec, finalReasonID, reasonStr, reasonFinalStatus, finalMsgID, fullText, opt.promptTokens, outTok, reasonTok, toolCalls...),
 	})
 
 	chars := utf8.RuneCountInString(fullText)
-	if chars == 0 && len(toolCalls) == 0 && !hitMaxTokens {
+	if chars == 0 && len(toolCalls) == 0 && reasonStr == "" && !hitMaxTokens {
 		s.deleteConv(convKey)
 	}
-	s.checkPostStreamQuota(acct, convKey, fullText)
+	postQuota := s.checkPostStreamQuota(acct, convKey, fullText)
 	logf("ok acct=%s model=%s proto=responses stream=true status=%s latency=%s chars=%d", acct, opt.displayModel, finalStatus, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	if postQuota {
+		return 0, false
+	}
 	return http.StatusOK, false
 }
 
@@ -790,7 +845,7 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	rawReason := col.reason.String()
 	if rawText == "" && rawReason == "" {
 		writeErr(w, http.StatusBadGateway, "上游没有返回内容（empty_response）", "empty_response", "api_error")
-		return http.StatusBadGateway, true
+		return http.StatusBadGateway, false
 	}
 	text := rawText
 	var rawCalls []doubao.ParsedToolCall
@@ -801,6 +856,7 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	reasoning := rawReason
 	toolCalls := rawCalls
 	respStatus := "completed"
+	reasonStatus := "completed"
 	if maxRunes := maxRunesForTokens(opt.maxTokens); maxRunes > 0 {
 		rem := maxRunes
 		rPart, rUsed, rCut := takeRunes(reasoning, rem)
@@ -810,6 +866,7 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 			text = ""
 			toolCalls = nil
 			respStatus = "incomplete"
+			reasonStatus = "incomplete"
 		} else {
 			tPart, tUsed, tCut := takeRunes(text, rem)
 			text = tPart
@@ -827,8 +884,12 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 		}
 	}
 	respID := "resp_" + shortHash(convKey+newUUID())
+	reasonID := ""
+	if reasoning != "" {
+		reasonID = "rs_" + shortHash(newUUID())
+	}
 	msgID := ""
-	if text != "" || (len(toolCalls) == 0 && respStatus == "completed") {
+	if text != "" || (len(toolCalls) == 0 && reasoning == "" && respStatus == "completed") {
 		msgID = "msg_" + shortHash(newUUID())
 	}
 	reasonTok := estimateTokens(reasoning)
@@ -847,13 +908,16 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	if acct != "" {
 		w.Header().Set("X-Doubao-Account", acct)
 	}
-	writeJSON(w, http.StatusOK, buildResponseObject(respID, opt.displayModel, respStatus, time.Now().Unix(), msgID, text, opt.promptTokens, outTok, reasonTok, toolCalls...))
+	writeJSON(w, http.StatusOK, buildResponseObject(respID, opt.displayModel, respStatus, time.Now().Unix(), reasonID, reasoning, reasonStatus, msgID, text, opt.promptTokens, outTok, reasonTok, toolCalls...))
 
 	chars := utf8.RuneCountInString(text)
-	s.checkPostStreamQuota(acct, convKey, rawText)
+	postQuota := s.checkPostStreamQuota(acct, convKey, rawText)
 	logf("ok acct=%s model=%s proto=responses stream=false status=%s latency=%s chars=%d", acct, opt.displayModel, respStatus, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	if postQuota {
+		return 0, false
+	}
 	return http.StatusOK, false
 }

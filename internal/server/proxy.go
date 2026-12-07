@@ -19,6 +19,7 @@ import (
 )
 
 // parseProxyURL validates http / https / socks5 / socks5h proxy URLs. Empty string means direct connection.
+// 错误消息不回显原始 URL，防止把含账号密码的代理串泄漏到日志或 HTTP 响应中。
 func parseProxyURL(raw string) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -26,7 +27,7 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("代理地址格式非法: %w", err)
+		return nil, fmt.Errorf("代理地址格式非法，请检查协议、特殊字符转义及主机端口")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
@@ -34,11 +35,21 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	default:
 		return nil, fmt.Errorf("不支持的代理协议 %q（仅支持 http / https / socks5 / socks5h）", u.Scheme)
 	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("代理地址缺少主机和端口")
+	host := u.Hostname()
+	portStr := u.Port()
+	if host == "" || portStr == "" {
+		return nil, fmt.Errorf("代理地址缺少合法的主机或端口（如 socks5://user:pass@1.2.3.4:1080）")
+	}
+	port, perr := strconv.Atoi(portStr)
+	if perr != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("代理端口非法（需在 1~65535 之间）")
 	}
 	return u, nil
 }
+
+type errRoundTripper struct{ err error }
+
+func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) { return nil, e.err }
 
 // dialSOCKS5 implements RFC 1928 / RFC 1929 SOCKS5 CONNECT (resolves domains remotely by default).
 func dialSOCKS5(ctx context.Context, proxyURL *url.URL, network, addr string) (net.Conn, error) {
@@ -270,7 +281,8 @@ func (s *Server) clientForProxy(rawProxy string, streaming bool) *http.Client {
 		tr, err := newTransportWithProxy(p, timeout)
 		if err != nil {
 			logf("proxy_invalid proxy=%s err=%v", maskProxy(p), err)
-			return s.stream
+			// 失败关闭（fail-closed）：已配置非空但非法的代理时绝不静默降级直连泄露服务器真实 IP
+			return &http.Client{Transport: errRoundTripper{err: fmt.Errorf("上游代理配置无效: %w", err)}}
 		}
 		c := &http.Client{Transport: tr}
 		s.proxyStream[p] = c
@@ -286,7 +298,7 @@ func (s *Server) clientForProxy(rawProxy string, streaming bool) *http.Client {
 	tr, err := newTransportWithProxy(p, 0)
 	if err != nil {
 		logf("proxy_invalid proxy=%s err=%v", maskProxy(p), err)
-		return s.http
+		return &http.Client{Timeout: timeout, Transport: errRoundTripper{err: fmt.Errorf("上游代理配置无效: %w", err)}}
 	}
 	c := &http.Client{Timeout: timeout, Transport: tr}
 	s.proxyHTTP[p] = c
@@ -302,9 +314,20 @@ func (s *Server) streamClientFor(acct config.Account) *http.Client {
 }
 
 func maskProxy(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
-		return raw
+		// 失败关闭脱敏：解析失败时绝不回显原始字符串（可能含未转义的账号密码）
+		if schemeIdx := strings.Index(s, "://"); schemeIdx > 0 {
+			rest := s[schemeIdx+3:]
+			if at := strings.LastIndex(rest, "@"); at >= 0 {
+				return s[:schemeIdx+3] + "***@" + rest[at+1:]
+			}
+		}
+		return "<invalid-proxy>"
 	}
 	if u.User != nil {
 		return u.Scheme + "://***@" + u.Host

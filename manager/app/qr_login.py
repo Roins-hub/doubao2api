@@ -139,6 +139,7 @@ class QRSession:
     error: str = ""
     last_poll: float = 0.0
     busy_count: int = 0
+    canceled_event: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def close(self) -> None:
@@ -310,7 +311,9 @@ class QRLoginManager:
         if not sess:
             raise KeyError("登录会话不存在或已过期")
         with sess.lock:
-            if sess.status in ("confirmed", "expired", "canceled"):
+            if sess.canceled_event.is_set() or sess.status in ("confirmed", "expired", "canceled"):
+                if sess.canceled_event.is_set():
+                    sess.status = "canceled"
                 return sess.public()
             if sess.expires_at <= time.time():
                 sess.status = "expired"
@@ -375,6 +378,11 @@ class QRLoginManager:
                 acct_name = sess.custom_name or (f"db-{uid[-6:]}" if len(uid) >= 6 else f"db-{secrets.token_hex(3)}")
                 prof = "桌面版" if matched_aid == "582478" else "网页版"
                 acct_note = sess.custom_note or (f"扫码({prof}) · {nickname}" if nickname else f"扫码({prof})")
+                if sess.canceled_event.is_set():
+                    sess.status = "canceled"
+                    sess.token = sess.image = ""
+                    sess.close()
+                    return sess.public()
                 on_confirmed(acct_name, cookie_str, device_id, web_id, acct_note, matched_aid, sess.proxy_url)
                 sess.account_name = acct_name
                 sess.nickname = nickname
@@ -393,9 +401,11 @@ class QRLoginManager:
         with self._guard:
             sess = self._sessions.pop(session_id, None)
         if sess:
-            sess.status = "canceled"
-            sess.token = sess.image = ""
-            sess.close()
+            sess.canceled_event.set()
+            with sess.lock:
+                sess.status = "canceled"
+                sess.token = sess.image = ""
+                sess.close()
         return {"ok": True}
 
 

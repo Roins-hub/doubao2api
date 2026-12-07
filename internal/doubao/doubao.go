@@ -35,9 +35,10 @@ type Msg struct {
 type ChatRequest struct {
 	Model       string          `json:"model"`
 	Messages    []Msg           `json:"messages"`
-	Stream      bool            `json:"stream"`
-	MaxTokens   int             `json:"max_tokens"`
-	Temperature *float64        `json:"temperature"`
+	Stream              bool            `json:"stream"`
+	MaxTokens           int             `json:"max_tokens"`
+	MaxCompletionTokens int             `json:"max_completion_tokens"`
+	Temperature         *float64        `json:"temperature"`
 	TopP        *float64        `json:"top_p"`
 	User        string          `json:"user"`
 	Metadata    map[string]any  `json:"metadata"`
@@ -198,22 +199,15 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 		}
 	}
 
-	// 工作模式下若未启用本地 Agent 桥接：
-	// - 携带客户端 tools/MCP 时注入通用工具调用协议；
-	// - 未携带 tools 时注入纯文本 API 约束；
-	// - 无论首轮（含长历史压平）还是后续多轮，都在末尾追加近端执行提醒，
-	//   防止超长历史把开头的约束淹没导致模型误调豆包内置沙箱（block_type: 10019）而死等连接。
+	// 未启用本地 Agent 桥接时：
+	// - 携带客户端 tools/MCP 时注入通用工具调用协议（无论是否开启 WorkMode 均生效）；
+	// - 工作模式下未携带 tools 时注入纯文本 API 约束，防止模型误调豆包内置沙箱（block_type: 10019）。
 	hasClientTools := len(o.Tools) > 0 && o.ToolChoice != "none"
-	if o.WorkMode && !o.AgentTools && strings.TrimSpace(text) != "" {
-		if o.ConversationID == "" {
-			if hasClientTools {
-				text = BuildToolPrompt(o.Tools, o.ToolChoice) + text
-			} else {
-				const noBuiltinToolGuard = "[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建外部文件，直接把完整回答与代码输出在当前回复正文中。\n\n"
-				text = noBuiltinToolGuard + text
-			}
-		}
+	if !o.AgentTools && strings.TrimSpace(text) != "" {
 		if hasClientTools {
+			if o.ConversationID == "" {
+				text = BuildToolPrompt(o.Tools, o.ToolChoice) + text
+			}
 			var names []string
 			for _, td := range o.Tools {
 				if td.Name != "" {
@@ -228,11 +222,17 @@ func BuildBody(req *ChatRequest, modelKey string, o BuildOptions) ([]byte, error
 				toolHint = "（可用外部工具：" + strings.Join(names, ", ") + "）"
 			}
 			reminder := "[重要执行约束] 严禁调用豆包自带的 bash/终端/文件/沙箱/skill 工具（那是豆包自己的隔离容器，不是用户的真实服务器或工作区）。如需执行命令或操作文件，必须且只能直接输出 " + ToolCallOpenTag + `{"name":"工具名","arguments":{...}}` + ToolCallCloseTag + " 调用外部工具" + toolHint + "；若无需调工具，请直接输出纯文本回答。"
-			if strings.HasPrefix(o.ToolChoice, "tool:") {
+			if o.ToolChoice == "required" {
+				reminder = "[强制要求] 严禁调用豆包内置沙箱/文件工具；本轮必须至少调用一个外部工具" + toolHint + "，且只能使用 " + ToolCallOpenTag + `{"name":"工具名","arguments":{...}}` + ToolCallCloseTag + " 格式输出。"
+			} else if strings.HasPrefix(o.ToolChoice, "tool:") {
 				reminder = fmt.Sprintf("[强制要求] 严禁调用豆包内置沙箱/文件工具；本轮必须用 %s 调用外部工具 %q。", ToolCallOpenTag, strings.TrimPrefix(o.ToolChoice, "tool:"))
 			}
 			text = text + "\n\n" + reminder
-		} else {
+		} else if o.WorkMode {
+			if o.ConversationID == "" {
+				const noBuiltinToolGuard = "[API运行约束] 当前处于纯文本 API 对话环境，严禁调用豆包内置的本地/云端工具、技能文档（skill）、文件读写、终端命令或沙箱环境；请勿读取任何技能说明或创建外部文件，直接把完整回答与代码输出在当前回复正文中。\n\n"
+				text = noBuiltinToolGuard + text
+			}
 			text = text + "\n\n[重要执行约束] 严禁调用豆包内置沙箱、本地设备连接、技能文档或文件读写/交付工具，不要创建外部文件或后台等待，请直接把完整回答与代码输出在当前回复正文中。"
 		}
 	}
@@ -578,23 +578,10 @@ func Pump(r io.Reader, sink Sink) error {
 		return nil
 	}
 
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			if ferr := dispatch(); ferr != nil {
-				return ferr
-			}
-			if err == io.EOF {
-				return io.EOF
-			}
-			return err
-		}
+	processLine := func(line string) error {
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
-			if err := dispatch(); err != nil {
-				return err
-			}
-			continue
+			return dispatch()
 		}
 		switch {
 		case strings.HasPrefix(line, "event:"):
@@ -603,6 +590,28 @@ func Pump(r io.Reader, sink Sink) error {
 			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		case strings.HasPrefix(line, ":"):
 			// 注释帧
+		}
+		return nil
+	}
+
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			if err == io.EOF {
+				if line != "" {
+					if perr := processLine(line); perr != nil {
+						return perr
+					}
+				}
+				if ferr := dispatch(); ferr != nil {
+					return ferr
+				}
+				return io.EOF
+			}
+			return err
+		}
+		if perr := processLine(line); perr != nil {
+			return perr
 		}
 	}
 }

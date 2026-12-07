@@ -149,19 +149,31 @@ func (m Msg) HasImages() bool {
 	return len(m.ImageRefs()) > 0
 }
 
-// ExtractImageRefs collects image references across messages (or only the last user message when reusing a conversation).
-func ExtractImageRefs(msgs []Msg, onlyLastUser bool) []ImageRef {
-	if onlyLastUser {
+// ExtractImageRefs collects image references across messages (or only the trailing user/tool turn when reusing a conversation).
+func ExtractImageRefs(msgs []Msg, onlyLastTurn bool) []ImageRef {
+	if onlyLastTurn {
+		lastTurnStart := len(msgs)
 		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i].Role == "user" {
-				return msgs[i].ImageRefs()
+			r := strings.ToLower(strings.TrimSpace(msgs[i].Role))
+			if r == "user" || r == "tool" {
+				lastTurnStart = i
+			} else {
+				break
 			}
 		}
-		return nil
+		if lastTurnStart >= len(msgs) {
+			return nil
+		}
+		var out []ImageRef
+		for i := lastTurnStart; i < len(msgs); i++ {
+			out = append(out, msgs[i].ImageRefs()...)
+		}
+		return out
 	}
 	var all []ImageRef
 	for _, m := range msgs {
-		if m.Role == "user" {
+		r := strings.ToLower(strings.TrimSpace(m.Role))
+		if r == "user" || r == "tool" {
 			all = append(all, m.ImageRefs()...)
 		}
 	}
@@ -271,6 +283,29 @@ func isPrivateIP(ip net.IP) bool {
 			return true
 		}
 		if ip4[0] >= 240 {
+			return true
+		}
+		return false
+	}
+	// 拦截 IPv6 过渡/映射前缀（NAT64 64:ff9b::/96、64:ff9b:1::/48、6to4 2002::/16、IPv4-compatible ::/96）
+	if ip16 := ip.To16(); ip16 != nil {
+		// 64:ff9b::/96 & 64:ff9b:1::/48
+		if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b {
+			return true
+		}
+		// 2002::/16 (6to4)
+		if ip16[0] == 0x20 && ip16[1] == 0x02 {
+			return true
+		}
+		// ::/96 (IPv4-compatible IPv6)
+		allZero := true
+		for i := 0; i < 12; i++ {
+			if ip16[i] != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
 			return true
 		}
 	}
@@ -517,7 +552,7 @@ type imagexCredentials struct {
 
 func allowedUploadBase(host string, imagex bool, baseURL string) (string, error) {
 	h := strings.TrimSpace(host)
-	if h == "" || strings.ContainsAny(h, "/@") {
+	if h == "" || strings.ContainsAny(h, "/@?#\\ \t\r\n") {
 		return "", fmt.Errorf("上游返回非法上传域名: %q", host)
 	}
 	if bu, err := url.Parse(baseURL); err == nil && bu.Scheme == "http" {
@@ -530,7 +565,11 @@ func allowedUploadBase(host string, imagex bool, baseURL string) (string, error)
 	if strings.Contains(h, ":") {
 		return "", fmt.Errorf("上游返回带端口的非法上传域名: %q", host)
 	}
-	lower := strings.ToLower(h)
+	parsed, err := url.Parse("https://" + h)
+	if err != nil || parsed.User != nil || parsed.Port() != "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" || !strings.EqualFold(parsed.Hostname(), h) {
+		return "", fmt.Errorf("上游返回非法上传域名: %q", host)
+	}
+	lower := strings.ToLower(parsed.Hostname())
 	if imagex {
 		if lower != "imagex.bytedanceapi.com" && lower != "imagex.volcengineapi.com" {
 			return "", fmt.Errorf("不受支持的 ImageX 域名: %q", host)
@@ -538,7 +577,7 @@ func allowedUploadBase(host string, imagex bool, baseURL string) (string, error)
 		return "https://" + lower, nil
 	}
 	for _, sfx := range []string{".snssdk.com", ".byteimg.com", ".volces.com"} {
-		if strings.HasSuffix(lower, sfx) {
+		if len(lower) > len(sfx) && strings.HasSuffix(lower, sfx) {
 			return "https://" + lower, nil
 		}
 	}
@@ -644,14 +683,21 @@ func escapeURIPath(uri string) string {
 	return strings.Join(segs, "/")
 }
 
+func noRedirectClient(c *http.Client) *http.Client {
+	if c == nil {
+		c = &http.Client{Timeout: 30 * time.Second}
+	}
+	cp := *c
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return fmt.Errorf("禁止图片上传接口重定向到 %s", req.URL.Hostname())
+	}
+	return &cp
+}
+
 // UploadImage executes Doubao's 4-step image upload & account registration protocol.
 func UploadImage(ctx context.Context, apiClient, storageClient *http.Client, opt UploadOptions, img ImageInput) (UploadedImage, error) {
-	if apiClient == nil {
-		apiClient = &http.Client{Timeout: 30 * time.Second}
-	}
-	if storageClient == nil {
-		storageClient = &http.Client{Timeout: 30 * time.Second}
-	}
+	apiClient = noRedirectClient(apiClient)
+	storageClient = noRedirectClient(storageClient)
 	base := strings.TrimRight(opt.BaseURL, "/")
 
 	apiPost := func(path string, payload any) (map[string]any, error) {

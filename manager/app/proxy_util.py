@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import json
 import os
 import socket
@@ -21,12 +22,18 @@ def validate_proxy_url(raw: str) -> str:
     s = (raw or "").strip()
     if not s:
         return ""
-    parsed = urllib.parse.urlsplit(s)
-    scheme = (parsed.scheme or "").lower()
+    try:
+        parsed = urllib.parse.urlsplit(s)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        # 绝不回显 urllib.parse 原始异常信息（可能包含未转义密码）
+        raise ValueError("代理地址格式错误，若密码含 @ / : / % 等特殊字符请先 URL 编码")
     if scheme not in ALLOWED_SCHEMES:
         raise ValueError(f"不支持的代理协议：{scheme or '空'}（仅支持 http://、https://、socks5://、socks5h://）")
-    if not parsed.hostname or not parsed.port:
-        raise ValueError("代理地址格式错误，需包含主机和端口，如 socks5://user:pass@1.2.3.4:1080")
+    if not host or not port or port < 1 or port > 65535:
+        raise ValueError("代理地址格式错误，需包含合法主机和端口，如 socks5://user:pass@1.2.3.4:1080")
     return s
 
 
@@ -37,11 +44,17 @@ def mask_proxy(raw: str) -> str:
     try:
         p = urllib.parse.urlsplit(s)
         hostport = f"{p.hostname}:{p.port}" if p.port else (p.hostname or "")
+        if not hostport:
+            raise ValueError("missing host")
         if p.username or p.password:
             return f"{p.scheme}://***@{hostport}"
         return f"{p.scheme}://{hostport}"
     except Exception:
-        return s
+        if "://" in s:
+            scheme, rest = s.split("://", 1)
+            if "@" in rest:
+                return f"{scheme}://***@{rest.rsplit('@', 1)[1]}"
+        return "<invalid-proxy>"
 
 
 def _cfg_path() -> Path:
@@ -66,6 +79,10 @@ def set_global_proxy(raw_proxy: str) -> dict:
 
     core.update_config_json(_mutate)
     gw_res = core.gw_json("POST", "/admin/proxy", {"proxy": proxy})
+    if isinstance(gw_res, dict) and gw_res.get("error"):
+        err = gw_res["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError(f"网关代理热更新失败：{msg}")
     return {"ok": True, "proxy": proxy, "masked": mask_proxy(proxy), "gateway": gw_res}
 
 
@@ -151,6 +168,8 @@ def connect_via_proxy(target_host: str, target_port: int, proxy_url: str = "", t
                 if not has_auth:
                     raise RuntimeError("SOCKS5 代理需要用户名和密码")
                 ub, pb = user.encode("utf-8"), pwd.encode("utf-8")
+                if len(ub) > 255 or len(pb) > 255:
+                    raise ValueError("SOCKS5 代理用户名或密码长度不能超过 255 字节")
                 sock.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
                 _, st = _recv_exact(sock, 2)
                 if st != 0:
@@ -186,8 +205,91 @@ def connect_via_proxy(target_host: str, target_port: int, proxy_url: str = "", t
         raise
 
 
+class _NestedTLSRawIO(io.RawIOBase):
+    def __init__(self, wrapper: "_NestedTLSSocket"):
+        self._w = wrapper
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int:
+        return self._w.recv_into(b)
+
+
+class _NestedTLSSocket:
+    """Pure-stdlib TLS-in-TLS socket using ssl.MemoryBIO layered over an outer SSLSocket (for https:// proxies)."""
+
+    def __init__(self, outer_sock: socket.socket, context: ssl.SSLContext, server_hostname: str):
+        self._outer = outer_sock
+        self._in_bio = ssl.MemoryBIO()
+        self._out_bio = ssl.MemoryBIO()
+        self._sslobj = context.wrap_bio(self._in_bio, self._out_bio, server_side=False, server_hostname=server_hostname)
+        self._do_io(self._sslobj.do_handshake)
+
+    def _flush_out(self) -> None:
+        data = self._out_bio.read()
+        if data:
+            self._outer.sendall(data)
+
+    def _do_io(self, fn, *args):
+        while True:
+            try:
+                res = fn(*args)
+                self._flush_out()
+                return res
+            except ssl.SSLWantReadError:
+                self._flush_out()
+                chunk = self._outer.recv(16384)
+                if not chunk:
+                    self._in_bio.write_eof()
+                else:
+                    self._in_bio.write(chunk)
+            except ssl.SSLWantWriteError:
+                self._flush_out()
+
+    def sendall(self, data: bytes) -> None:
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            n = self._do_io(self._sslobj.write, view[total:])
+            total += n
+
+    def recv(self, bufsize: int = 16384) -> bytes:
+        try:
+            return self._do_io(self._sslobj.read, bufsize)
+        except ssl.SSLEOFError:
+            return b""
+
+    def recv_into(self, buffer, nbytes: int = 0) -> int:
+        view = memoryview(buffer)
+        want = len(view) if nbytes <= 0 else min(nbytes, len(view))
+        data = self.recv(want)
+        if not data:
+            return 0
+        view[: len(data)] = data
+        return len(data)
+
+    def makefile(self, mode: str = "r", buffering: int = -1, *args, **kwargs):
+        if "b" in mode:
+            return io.BufferedReader(_NestedTLSRawIO(self))
+        return io.TextIOWrapper(io.BufferedReader(_NestedTLSRawIO(self)))
+
+    def settimeout(self, timeout) -> None:
+        self._outer.settimeout(timeout)
+
+    def close(self) -> None:
+        try:
+            self._do_io(self._sslobj.unwrap)
+        except Exception:
+            pass
+        try:
+            self._outer.close()
+        except Exception:
+            pass
+
+
 class ProxiedIPv4HTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection with IPv4 direct or HTTP/HTTPS/SOCKS5 proxy tunneling."""
+    """HTTPSConnection with IPv4 direct or HTTP/HTTPS/SOCKS5 proxy tunneling (supports TLS-in-TLS)."""
 
     def __init__(self, host, port=443, timeout=15, context=None, proxy_url: str = ""):
         super().__init__(host, port=port, timeout=timeout, context=context)
@@ -195,7 +297,10 @@ class ProxiedIPv4HTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self):
         sock = connect_via_proxy(self.host, self.port, self._proxy_url, timeout=self.timeout or 15)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        if isinstance(sock, ssl.SSLSocket):
+            self.sock = _NestedTLSSocket(sock, self._context, server_hostname=self.host)
+        else:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 def test_proxy(raw_proxy: str = "") -> dict:

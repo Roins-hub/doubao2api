@@ -268,6 +268,10 @@ def sync_upstream_models() -> dict:
     old_models, new_models = core.update_config_json(_mutate)
 
     reload_res = core.gw_json("POST", "/admin/reload-models")
+    if isinstance(reload_res, dict) and reload_res.get("error"):
+        err = reload_res["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError(f"模型已写入配置，但网关热重载失败：{msg}")
     added = [x for x in new_models if x not in old_models]
     return {
         "ok": True,

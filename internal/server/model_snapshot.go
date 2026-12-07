@@ -14,6 +14,7 @@ type modelSnapshot struct {
 	modelList    []string
 	modelAliases map[string]string
 	modelParams  map[string]config.ModelParam
+	disabledKeys map[string]bool
 }
 
 func newModelSnapshot(cfg *config.Config, fallbackDefault string) *modelSnapshot {
@@ -21,6 +22,7 @@ func newModelSnapshot(cfg *config.Config, fallbackDefault string) *modelSnapshot
 		defaultModel: cfg.DefaultModel,
 		modelAliases: make(map[string]string, len(cfg.ModelAliases)),
 		modelParams:  make(map[string]config.ModelParam, len(cfg.ModelParams)),
+		disabledKeys: make(map[string]bool),
 	}
 	if snap.defaultModel == "" {
 		snap.defaultModel = fallbackDefault
@@ -60,6 +62,15 @@ func newModelSnapshot(cfg *config.Config, fallbackDefault string) *modelSnapshot
 			add(k)
 		}
 	}
+	// 预计算已停用模型对应的上游 model_item_key，防止客户端通过别名或原始 key 绕过停用策略
+	for name, p := range snap.modelParams {
+		if p.Enabled != nil && !*p.Enabled {
+			snap.disabledKeys[name] = true
+			if resolved := snap.ResolveModel(name); resolved != "" {
+				snap.disabledKeys[resolved] = true
+			}
+		}
+	}
 	return snap
 }
 
@@ -97,7 +108,15 @@ func (m *modelSnapshot) ModelEnabled(name string) bool {
 	if p, ok := m.modelParams[name]; ok && p.Enabled != nil {
 		return *p.Enabled
 	}
-	return true
+	if resolved := m.ResolveModel(name); resolved != "" {
+		if p, ok := m.modelParams[resolved]; ok && p.Enabled != nil {
+			return *p.Enabled
+		}
+		if m.disabledKeys[resolved] {
+			return false
+		}
+	}
+	return !m.disabledKeys[name]
 }
 
 func (m *modelSnapshot) ModelParamFor(modelName, modelKey string) (config.ModelParam, bool) {

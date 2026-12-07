@@ -532,11 +532,14 @@ finish:
 	if chars == 0 && len(toolCalls) == 0 && !hitMaxTokens {
 		s.deleteConv(convKey)
 	}
-	s.checkPostStreamQuota(acct, convKey, emittedText.String())
+	postQuota := s.checkPostStreamQuota(acct, convKey, emittedText.String())
 	logf("ok acct=%s model=%s proto=anthropic stream=true stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	if postQuota {
+		return 0, false
+	}
 	return http.StatusOK, false
 }
 
@@ -665,11 +668,14 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		},
 	})
 	chars := utf8.RuneCountInString(text)
-	s.checkPostStreamQuota(acct, convKey, rawText)
+	postQuota := s.checkPostStreamQuota(acct, convKey, rawText)
 	logf("ok acct=%s model=%s proto=anthropic stream=false stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: opt.displayModel, Account: accountLogFor(r.Context(), acct), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	if postQuota {
+		return 0, false
+	}
 	return http.StatusOK, false
 }
 
@@ -752,20 +758,21 @@ func extractAnthropicParts(raw json.RawMessage) (string, []map[string]any) {
 			}
 		case "tool_result":
 			t, subImgs := extractAnthropicParts(blk.Content)
-			if t != "" {
-				if b.Len() > 0 {
-					b.WriteString("\n")
-				}
-				hdr := "[工具返回"
-				if blk.ToolUseID != "" {
-					hdr += " id=" + blk.ToolUseID
-				}
-				if blk.IsError {
-					hdr += " error=true"
-				}
-				hdr += "]\n"
-				b.WriteString(hdr + t)
+			if b.Len() > 0 {
+				b.WriteString("\n")
 			}
+			hdr := "[工具返回"
+			if blk.ToolUseID != "" {
+				hdr += " id=" + blk.ToolUseID
+			}
+			if blk.IsError {
+				hdr += " error=true"
+			}
+			hdr += "]\n"
+			if t == "" && len(subImgs) == 0 {
+				t = "(empty)"
+			}
+			b.WriteString(hdr + t)
 			if len(subImgs) > 0 {
 				imgs = append(imgs, subImgs...)
 			}

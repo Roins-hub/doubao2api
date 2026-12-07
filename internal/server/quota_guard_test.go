@@ -205,6 +205,7 @@ func TestTransient502CompactRetryAndFailoverLogs(t *testing.T) {
 	// 验证请求日志里记录了完整的切号与重试原因链
 	reqLogReq := httptest.NewRequest(http.MethodGet, "/admin/logs?limit=5", nil)
 	reqLogReq.RemoteAddr = "127.0.0.1:12345"
+	reqLogReq.Header.Set("Authorization", "Bearer tok-test")
 	wLog := httptest.NewRecorder()
 	srv.ServeHTTP(wLog, reqLogReq)
 	logResp := wLog.Body.String()

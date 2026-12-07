@@ -20,6 +20,29 @@ ACCOUNTS_FILE = os.environ.get(
 )
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "panel.db"))
 CONFIG_LOCK = threading.Lock()
+ACCOUNTS_LOCK = threading.Lock()
+
+
+def _atomic_write_secret(dst: str, text: str) -> None:
+    """以 0600 权限创建唯一临时文件并原子替换目标文件，防止凭据文件短暂 0644 暴露与并发覆盖。"""
+    dst_abs = os.path.abspath(dst)
+    os.makedirs(os.path.dirname(dst_abs), exist_ok=True)
+    tmp_path = f"{dst_abs}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, dst_abs)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def update_config_json(mutator):
@@ -29,11 +52,7 @@ def update_config_json(mutator):
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
         res = mutator(cfg)
-        tmp_path = f"{cfg_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        os.replace(tmp_path, cfg_path)
+        _atomic_write_secret(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
         return res
 
 
@@ -158,39 +177,31 @@ def gw_json(method: str, path: str, body=None, timeout: int = 30):
 
 # ---------------- 账号同步 ----------------
 def sync_accounts() -> dict:
-    """把面板启用的账号原子写入 accounts.json（0600 权限），并让网关热加载。"""
-    conn = db()
-    try:
-        rows = conn.execute(
-            "SELECT name,cookie,device_id,web_id,note,local_app_id,proxy,priority FROM accounts WHERE enabled=1 ORDER BY priority ASC, created_at ASC"
-        ).fetchall()
-    finally:
-        conn.close()
-    payload = {
-        "accounts": [
-            {
-                "name": r["name"],
-                "cookie": r["cookie"],
-                "device_id": r["device_id"],
-                "web_id": r["web_id"],
-                "note": r["note"],
-                "local_app_id": (r["local_app_id"] or "582478"),
-                "proxy": (r["proxy"] or ""),
-                "priority": int(r["priority"] if r["priority"] is not None else 10),
-            }
-            for r in rows
-        ]
-    }
-    dst = os.path.abspath(ACCOUNTS_FILE)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp = dst + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, dst)
+    """把面板启用的账号线程安全地原子写入 accounts.json（0600 权限），并让网关热加载。"""
+    with ACCOUNTS_LOCK:
+        conn = db()
+        try:
+            rows = conn.execute(
+                "SELECT name,cookie,device_id,web_id,note,local_app_id,proxy,priority FROM accounts WHERE enabled=1 ORDER BY priority ASC, created_at ASC"
+            ).fetchall()
+        finally:
+            conn.close()
+        payload = {
+            "accounts": [
+                {
+                    "name": r["name"],
+                    "cookie": r["cookie"],
+                    "device_id": r["device_id"],
+                    "web_id": r["web_id"],
+                    "note": r["note"],
+                    "local_app_id": (r["local_app_id"] or "582478"),
+                    "proxy": (r["proxy"] or ""),
+                    "priority": int(r["priority"] if r["priority"] is not None else 10),
+                }
+                for r in rows
+            ]
+        }
+        _atomic_write_secret(ACCOUNTS_FILE, json.dumps(payload, ensure_ascii=False, indent=2))
     return gw_json("POST", "/admin/reload")
 
 

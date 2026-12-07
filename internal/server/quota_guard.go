@@ -273,12 +273,18 @@ func peekStreamForQuotaTimed(ctx context.Context, body io.Reader, maxWait time.D
 
 		cur := textAcc.String()
 		if cur != "" {
+			rc := utf8.RuneCountInString(cur)
 			if isQuotaExhaustedText(cur) {
+				// 命中额度耗尽关键词时继续预读至 SSE_REPLY_END / EOF（以完整捕获「预计X月X日恢复」日期），
+				// 若正文后续超过 160 字则证明是普通长回答，立即清除 quotaMsg 并正常放行。
 				quotaMsg = strings.TrimSpace(cur)
+				return
+			}
+			if quotaMsg != "" && rc > 160 {
+				quotaMsg = ""
 				earlyExit = true
 				return
 			}
-			rc := utf8.RuneCountInString(cur)
 			if rc >= 80 || (rc >= 6 && !couldBeQuotaPrefix(cur)) {
 				earlyExit = true
 			}
@@ -376,14 +382,17 @@ peekLoop:
 	}, ""
 }
 
-// checkPostStreamQuota 兜底检查：若流结束后正文仍是额度耗尽提示，仍补记账号冷却并解绑粘性会话。
-func (s *Server) checkPostStreamQuota(acct, convKey, fullText string) {
+// checkPostStreamQuota 兜底检查：若流结束后正文仍是额度耗尽提示，仍补记账号冷却、清理 Agent 会话并解绑粘性会话。
+// 返回 true 表示命中了额度耗尽提示，调用方不应再对该账号调用 NoteSuccess / BindSticky。
+func (s *Server) checkPostStreamQuota(acct, convKey, fullText string) bool {
 	if acct == "" || !isQuotaExhaustedText(fullText) {
-		return
+		return false
 	}
 	cd := parseQuotaCooldown(fullText, time.Now())
 	s.pool.NoteQuotaExhausted(acct, cd, truncate(strings.TrimSpace(fullText), 120))
 	s.pool.UnbindSticky(convKey)
 	s.deleteConv(convKey)
+	agentDelete(convKey)
 	logf("quota_exhausted_post acct=%s cooldown=%s msg=%s", acct, cd.Round(time.Minute), truncate(strings.TrimSpace(fullText), 100))
+	return true
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -447,16 +448,42 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 			continue
 		}
 		logf("agent_ack_hit base=%d calls=%d", base, len(calls))
+		maxSeq := base
+		parsedSeq := false
 		for _, call := range calls {
+			if meta, ok := call["agent_meta"].(map[string]any); ok {
+				if mid, ok := meta["msg_id"].(string); ok {
+					if idx := strings.LastIndex(mid, ":"); idx >= 0 {
+						if n, err := strconv.Atoi(mid[idx+1:]); err == nil && n >= base {
+							if !parsedSeq || n > maxSeq {
+								maxSeq = n
+								parsedSeq = true
+							}
+						}
+					}
+				}
+			}
 			if p, stop := s.agentHandleCall(ctx, acct, sess, call); stop {
+				nextSeq := base + 1
+				if parsedSeq {
+					nextSeq = maxSeq + 1
+				}
 				sess.mu.Lock()
-				sess.NextSeq = base + window
+				if nextSeq > sess.NextSeq {
+					sess.NextSeq = nextSeq
+				}
 				sess.mu.Unlock()
 				return p, true
 			}
 		}
+		nextSeq := base + len(calls)
+		if parsedSeq && maxSeq+1 > nextSeq {
+			nextSeq = maxSeq + 1
+		}
 		sess.mu.Lock()
-		sess.NextSeq = base + window
+		if nextSeq > sess.NextSeq {
+			sess.NextSeq = nextSeq
+		}
 		sess.mu.Unlock()
 	}
 }
@@ -479,7 +506,10 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 		sess = &agentSession{Account: acct.Name}
 	}
 	sess.mu.Lock()
-	sess.AgentID = uk
+	if sess.AgentID != uk {
+		sess.AgentID = uk
+		sess.NextSeq = 0
+	}
 	if m := regexpSandbox.FindSubmatch(body); len(m) > 1 {
 		sess.SandboxID = string(m[1])
 	}
@@ -497,7 +527,11 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	if resp == nil {
 		return st, retry, errMsg
 	}
-	defer resp.Body.Close()
+	// 先 cancel() 再 Close()，确保提前退出时立即打断底层 HTTP/1.1 Read，避免 Close 阻塞
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
 
 	// 先启动工具队列轮询，再做带时限与可取消上下文的首包额度窥探：
 	// 若上游首步即下发内部工具或 IDE 工具并等待回填，轮询可立刻介入处理/取消预读，不阻塞在写头前。
@@ -542,6 +576,11 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 		s.deleteConv(convKey)
 		logf("quota_exhausted acct=%s cooldown=%s msg=%s", acct.Name, cd.Round(time.Minute), truncate(quotaMsg, 100))
 		return http.StatusTooManyRequests, true, fmt.Sprintf("账号 %s 额度已用完（%s）", acct.Name, truncate(quotaMsg, 80))
+	}
+	if r.Context().Err() != nil {
+		stopPoll(true)
+		logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(opt.started).Round(time.Millisecond))
+		return 0, false, ""
 	}
 
 	hdr := w.Header()
@@ -649,6 +688,11 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	}
 
 finish:
+	if r.Context().Err() != nil {
+		stopPoll(true)
+		logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(opt.started).Round(time.Millisecond))
+		return 0, false, ""
+	}
 	stopPoll(false)
 	closeThink()
 
@@ -656,7 +700,7 @@ finish:
 		s.setConv(convKey, convID, sectionID, acct.Name)
 	}
 	fullText := emittedText.String()
-	s.checkPostStreamQuota(acct.Name, convKey, fullText)
+	postQuota := s.checkPostStreamQuota(acct.Name, convKey, fullText)
 
 	pmu.Lock()
 	pc := pending
@@ -716,6 +760,9 @@ finish:
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: model, Account: accountLogFor(r.Context(), acct.Name), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})
+	if postQuota {
+		return 0, false, ""
+	}
 	return http.StatusOK, false, ""
 }
 

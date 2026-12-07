@@ -79,6 +79,7 @@ func TestConcurrentAdminReloadModelsNoRace(t *testing.T) {
 			writeCfg(i)
 			req := httptest.NewRequest(http.MethodPost, "/admin/reload-models", nil)
 			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Authorization", "Bearer tok-test")
 			w := httptest.NewRecorder()
 			srv.ServeHTTP(w, req)
 			if w.Code != http.StatusOK {
@@ -103,6 +104,7 @@ func TestConcurrentAdminReloadModelsNoRace(t *testing.T) {
 
 				req2 := httptest.NewRequest(http.MethodGet, "/admin/models", nil)
 				req2.RemoteAddr = "127.0.0.1:12345"
+				req2.Header.Set("Authorization", "Bearer tok-test")
 				w2 := httptest.NewRecorder()
 				srv.ServeHTTP(w2, req2)
 				if w2.Code != http.StatusOK {

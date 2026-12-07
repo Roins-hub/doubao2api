@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -412,7 +413,7 @@ func TestQuotaGuardShortNormalAnswerAndTrustedVerification(t *testing.T) {
 		mux.HandleFunc("/alice/commerce/sale/subscription/quota/summary/", func(w http.ResponseWriter, r *http.Request) {
 			atomic.AddInt32(&quotaCalls, 1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"data":{"window_limits":[{"total_amount":100,"used_amount":25}]}}`))
+			_, _ = w.Write(testQuotaPayload("75", testQuotaWin{"window_limit_section", "monthly_quota", "100", "25", time.Now().Add(240 * time.Hour).UnixMilli()}))
 		})
 		mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -505,52 +506,225 @@ func TestQuotaGuardShortNormalAnswerAndTrustedVerification(t *testing.T) {
 		}
 	})
 
-	t.Run("confirmed_quota_api_persists_long_cooldown_including_multi_window", func(t *testing.T) {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/alice/commerce/sale/subscription/quota/summary/", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			// 模拟双窗口：5h 窗口 20/20 已耗尽，7d 窗口仍有余量（20/100）
-			_, _ = w.Write([]byte(`{"data":{"window_limits":[{"total_amount":20,"used_amount":20},{"total_amount":100,"used_amount":20}]}}`))
+	t.Run("unrelated_feature_group_exhausted_keeps_chat_account", func(t *testing.T) {
+		srv, w, poolStatePath := runQuotaBannerScenario(t, newTestServer, func() []byte {
+			end := time.Now().Add(240 * time.Hour).UnixMilli()
+			return testQuotaPayload("15,693",
+				testQuotaWin{"window_limit_section", "monthly_quota", "16,200", "507", end},
+				testQuotaWin{"window_limit_section", "image_generation_quota", "50", "50", end},
+			)
 		})
-		mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			if strings.Contains(r.Header.Get("Cookie"), "acc1_cookie") {
-				b, _ := json.Marshal(map[string]string{"text": "近 7 天免费额度已用完，预计12月12日 20:30 恢复。开通订阅畅享更多额度。"})
-				_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
-				_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
-				return
-			}
-			b, _ := json.Marshal(map[string]string{"text": "已确认耗尽并切换到备用账号"})
-			_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
-			_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+		if w.Code != http.StatusOK || w.Header().Get("X-Doubao-Account") != "acc-1" || !strings.Contains(w.Body.String(), "免费额度已用完") {
+			t.Fatalf("unrelated feature group exhaustion must not remove chat account: code=%d acct=%q body=%s", w.Code, w.Header().Get("X-Doubao-Account"), w.Body.String())
+		}
+		assertNoCooling(t, srv)
+		assertNotPersisted(t, poolStatePath)
+	})
+
+	t.Run("only_unrelated_group_exhausted_is_unattributable_short_cooldown", func(t *testing.T) {
+		srv, w, poolStatePath := runQuotaBannerScenario(t, newTestServer, func() []byte {
+			return testQuotaPayload("0", testQuotaWin{"window_limit_section", "image_generation_quota", "50", "50", time.Now().Add(48 * time.Hour).UnixMilli()})
 		})
-		upstream := httptest.NewServer(mux)
-		defer upstream.Close()
+		if w.Code != http.StatusOK || w.Header().Get("X-Doubao-Account") != "acc-2" {
+			t.Fatalf("expected short failover to acc-2, got code=%d acct=%q body=%s", w.Code, w.Header().Get("X-Doubao-Account"), w.Body.String())
+		}
+		assertShortCooling(t, srv, "acc-1")
+		assertNotPersisted(t, poolStatePath)
+	})
 
-		poolStatePath := filepath.Join(t.TempDir(), "pool_state.json")
-		srv := newTestServer(t, upstream.URL, poolStatePath)
+	t.Run("partial_chat_window_exhaustion_is_short_non_persisted", func(t *testing.T) {
+		srv, w, poolStatePath := runQuotaBannerScenario(t, newTestServer, func() []byte {
+			now := time.Now()
+			return testQuotaPayload("6,295",
+				testQuotaWin{"window_limit_section", "monthly_quota", "16,200", "16,200", now.Add(2 * time.Hour).UnixMilli()},
+				testQuotaWin{"incentive_quota_section", "doubao_activity_reward_quota", "7,600", "1,305", now.Add(72 * time.Hour).UnixMilli()},
+			)
+		})
+		if w.Code != http.StatusOK || w.Header().Get("X-Doubao-Account") != "acc-2" {
+			t.Fatalf("expected short failover to acc-2, got code=%d acct=%q body=%s", w.Code, w.Header().Get("X-Doubao-Account"), w.Body.String())
+		}
+		assertShortCooling(t, srv, "acc-1")
+		assertNotPersisted(t, poolStatePath)
+	})
 
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"你好"}]}`))
-		req.Header.Set("Authorization", "Bearer tok-test")
-		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, req)
-
+	t.Run("confirmed_uses_window_end_time_not_later_banner_date", func(t *testing.T) {
+		// 正文声称 5 天后恢复，但可信接口显示对话窗口最早 2 小时后重置：冷却必须以 2 小时为准
+		later := time.Now().Add(5 * 24 * time.Hour)
+		banner := fmt.Sprintf("近 7 天免费额度已用完，预计%d月%d日 %02d:%02d 恢复。开通订阅畅享更多额度。", int(later.Month()), later.Day(), later.Hour(), later.Minute())
+		srv, w, poolStatePath := runQuotaBannerScenarioWithText(t, newTestServer, banner, func() []byte {
+			now := time.Now()
+			return testQuotaPayload("0",
+				testQuotaWin{"window_limit_section", "monthly_quota", "16,200", "16,200", now.Add(2 * time.Hour).UnixMilli()},
+				testQuotaWin{"incentive_quota_section", "doubao_activity_reward_quota", "7,600", "7,600", now.Add(30 * time.Hour).UnixMilli()},
+			)
+		})
 		if w.Code != http.StatusOK || w.Header().Get("X-Doubao-Account") != "acc-2" {
 			t.Fatalf("expected failover to acc-2, got code=%d acct=%q body=%s", w.Code, w.Header().Get("X-Doubao-Account"), w.Body.String())
 		}
-		foundLong := false
+		var left int64 = -1
 		for _, st := range srv.pool.Stats() {
-			if st.Name == "acc-1" && st.Cooling && st.CoolLeftMS >= 1800_000 {
-				foundLong = true
+			if st.Name == "acc-1" && st.Cooling {
+				left = st.CoolLeftMS
 			}
 		}
-		if !foundLong {
-			t.Fatalf("expected confirmed quota exhaustion to apply >=30m cooldown on acc-1, stats=%+v", srv.pool.Stats())
+		if left < int64((115*time.Minute)/time.Millisecond) || left > int64((2*time.Hour)/time.Millisecond) {
+			t.Fatalf("expected cooldown ≈ 2h from earliest chat window end_time (not banner date), got %dms", left)
 		}
 		raw, err := os.ReadFile(poolStatePath)
 		if err != nil || !strings.Contains(string(raw), `"acc-1"`) {
 			t.Fatalf("expected confirmed quota exhaustion to persist to pool_state.json, err=%v raw=%s", err, string(raw))
 		}
 	})
+}
+
+type testQuotaWin struct {
+	section, group, total, used string
+	endMs                       int64
+}
+
+// testQuotaPayload 按真实 quota/summary 结构（data.<section>.window_limit_groups[].window_limits[]）构造响应。
+func testQuotaPayload(remaining string, wins ...testQuotaWin) []byte {
+	data := map[string]any{"quota_remaining_amount": remaining}
+	for _, w := range wins {
+		sec, _ := data[w.section].(map[string]any)
+		if sec == nil {
+			sec = map[string]any{"usage_exhausted": false, "window_limit_groups": []any{}}
+			data[w.section] = sec
+		}
+		sec["window_limit_groups"] = append(sec["window_limit_groups"].([]any), map[string]any{
+			"feature_group": w.group,
+			"window_limits": []any{map[string]any{
+				"total_amount": w.total, "used_amount": w.used,
+				"start_time": 0, "end_time": w.endMs, "window_type": 4,
+			}},
+		})
+	}
+	b, _ := json.Marshal(map[string]any{"code": 0, "data": data})
+	return b
+}
+
+func runQuotaBannerScenario(t *testing.T, newSrv func(*testing.T, string, string) *Server, payload func() []byte) (*Server, *httptest.ResponseRecorder, string) {
+	return runQuotaBannerScenarioWithText(t, newSrv, "近 7 天免费额度已用完，预计12月12日 20:30 恢复。开通订阅畅享更多额度。", payload)
+}
+
+func runQuotaBannerScenarioWithText(t *testing.T, newSrv func(*testing.T, string, string) *Server, banner string, payload func() []byte) (*Server, *httptest.ResponseRecorder, string) {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/alice/commerce/sale/subscription/quota/summary/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload())
+	})
+	mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		text := "备用账号正常回复"
+		if strings.Contains(r.Header.Get("Cookie"), "acc1_cookie") {
+			text = banner
+		}
+		b, _ := json.Marshal(map[string]string{"text": text})
+		_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
+		_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+	})
+	upstream := httptest.NewServer(mux)
+	t.Cleanup(upstream.Close)
+
+	poolStatePath := filepath.Join(t.TempDir(), "pool_state.json")
+	srv := newSrv(t, upstream.URL, poolStatePath)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"你好"}]}`))
+	req.Header.Set("Authorization", "Bearer tok-test")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	return srv, w, poolStatePath
+}
+
+func assertNoCooling(t *testing.T, srv *Server) {
+	t.Helper()
+	for _, st := range srv.pool.Stats() {
+		if st.Cooling {
+			t.Fatalf("expected no cooling, got %+v", st)
+		}
+	}
+}
+
+func assertShortCooling(t *testing.T, srv *Server, name string) {
+	t.Helper()
+	for _, st := range srv.pool.Stats() {
+		if st.Name != name {
+			continue
+		}
+		if !st.Cooling || st.CoolLeftMS > 60_000 {
+			t.Fatalf("expected short (<=60s) in-memory cooldown on %s, got %+v", name, st)
+		}
+		return
+	}
+	t.Fatalf("account %s not found", name)
+}
+
+func assertNotPersisted(t *testing.T, poolStatePath string) {
+	t.Helper()
+	if raw, err := os.ReadFile(poolStatePath); err == nil && strings.Contains(string(raw), "acc-1") {
+		t.Fatalf("cooldown must NOT be persisted to pool_state.json: %s", string(raw))
+	}
+}
+
+func TestClassifyChatQuota(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	ms := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
+	monthly := func(total, used float64, end int64) quotaWindow {
+		return quotaWindow{Section: "window_limit_section", FeatureGroup: "monthly_quota", Total: total, Used: used, EndMs: end}
+	}
+	reward := func(total, used float64, end int64) quotaWindow {
+		return quotaWindow{Section: "incentive_quota_section", FeatureGroup: "doubao_activity_reward_quota", Total: total, Used: used, EndMs: end}
+	}
+	cases := []struct {
+		name  string
+		q     quotaResult
+		want  chatQuotaState
+		wantD time.Duration
+	}{
+		{"free_account_without_windows", quotaResult{hasRemainingAmount: true}, chatQuotaUnknown, 0},
+		{"unrelated_group_only", quotaResult{windows: []quotaWindow{{Section: "window_limit_section", FeatureGroup: "image_generation_quota", Total: 5, Used: 5, EndMs: ms(time.Hour)}}}, chatQuotaUnknown, 0},
+		{"unknown_section", quotaResult{windows: []quotaWindow{{Section: "enterprise_window_limit_section", FeatureGroup: "monthly_quota", Total: 5, Used: 5, EndMs: ms(time.Hour)}}}, chatQuotaUnknown, 0},
+		{"available", quotaResult{windows: []quotaWindow{monthly(100, 10, ms(time.Hour))}}, chatQuotaAvailable, 0},
+		{"partial", quotaResult{windows: []quotaWindow{monthly(100, 100, ms(time.Hour)), reward(10, 1, ms(2 * time.Hour))}}, chatQuotaAmbiguous, 0},
+		{"remaining_amount_conflict", quotaResult{windows: []quotaWindow{monthly(100, 100, ms(time.Hour))}, hasRemainingAmount: true, remainingAmount: 50}, chatQuotaAmbiguous, 0},
+		{"missing_end_time", quotaResult{windows: []quotaWindow{monthly(100, 100, 0)}}, chatQuotaAmbiguous, 0},
+		{"expired_window_ignored", quotaResult{windows: []quotaWindow{monthly(100, 100, ms(-time.Minute)), reward(10, 1, ms(time.Hour))}}, chatQuotaAvailable, 0},
+		{"future_window_ignored", quotaResult{windows: []quotaWindow{{Section: "window_limit_section", FeatureGroup: "monthly_quota", Total: 10, Used: 10, StartMs: ms(time.Hour), EndMs: ms(48 * time.Hour)}}}, chatQuotaUnknown, 0},
+		{"exhausted_earliest_end", quotaResult{windows: []quotaWindow{monthly(100, 100, ms(3 * time.Hour)), reward(10, 10, ms(90 * time.Minute))}, hasRemainingAmount: true}, chatQuotaExhausted, 90 * time.Minute},
+		{"exhausted_capped_7d", quotaResult{windows: []quotaWindow{monthly(100, 120, ms(30 * 24 * time.Hour))}}, chatQuotaExhausted, maxQuotaCooldown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, d := classifyChatQuota(tc.q, now)
+			if got != tc.want || d != tc.wantD {
+				t.Fatalf("got (%v, %v), want (%v, %v)", got, d, tc.want, tc.wantD)
+			}
+		})
+	}
+}
+
+func TestExtractQuotaWindowsRealShape(t *testing.T) {
+	raw := `{"code":0,"data":{"quota_remaining_amount":"21,988",
+		"incentive_quota_section":{"usage_exhausted":false,"window_limit_groups":[{"feature_group":"doubao_activity_reward_quota","feature_group_name":"活动赠送额度","window_limits":[{"end_time":1796875513693,"start_time":0,"total_amount":"7,600","used_amount":"1,305","window_type":3}]}]},
+		"window_limit_section":{"usage_exhausted":false,"window_limit_groups":[{"feature_group":"monthly_quota","feature_group_name":"","window_limits":[{"end_time":1798702117599,"start_time":0,"total_amount":"16,200","used_amount":"507","window_type":4}]}]},
+		"enterprise_window_limit_section":{"usage_exhausted":false,"window_limit_groups":[]}}}`
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatal(err)
+	}
+	wins := extractQuotaWindows(payload["data"].(map[string]any))
+	if len(wins) != 2 {
+		t.Fatalf("expected 2 windows, got %+v", wins)
+	}
+	var sumRemain float64
+	for _, w := range wins {
+		if !chatQuotaSections[w.Section] || !chatQuotaFeatureGroups[w.FeatureGroup] || w.EndMs <= 0 {
+			t.Fatalf("unexpected window attribution: %+v", w)
+		}
+		sumRemain += w.Total - w.Used
+	}
+	if sumRemain != 21988 {
+		t.Fatalf("chat windows remaining should equal quota_remaining_amount 21988, got %v", sumRemain)
+	}
 }

@@ -68,61 +68,118 @@ func isQuotaExhaustedText(s string) bool {
 type quotaConfirmStatus uint8
 
 const (
-	quotaNotExhausted quotaConfirmStatus = iota // 可信接口确认仍有余量，或正文不构成官方额度横幅
-	quotaConfirmed                              // 可信额度接口确认已耗尽（Total > 0 && Remaining <= 0）
-	quotaUnverified                             // 正文匹配官方横幅但额度接口不可达/无结构化余量，仅做短暂非持久化切号，绝不写长冷却
+	quotaNotExhausted quotaConfirmStatus = iota // 适用窗口均有余量（确认误判），或正文不构成官方额度横幅
+	quotaConfirmed                              // 适用于对话的全部有效窗口均已耗尽，且恢复时间可由接口 end_time 验证
+	quotaUnverified                             // 命中强特征官方横幅但窗口归属/恢复时间无法确认：仅短暂非持久化切号，绝不写长冷却
 )
 
-// confirmQuotaExhausted 在写入任何冷却之前，优先调用豆包可信额度接口确认账号是否真实耗尽：
-// - 若接口确认仍有余量（Remaining > 0），判定为普通回答，绝不冷却/切号；
-// - 若接口确认已耗尽（Total > 0 && Remaining <= 0），返回 quotaConfirmed，允许写入持久化长冷却；
-// - 若接口不可达或未返回结构化窗口数据，返回 quotaUnverified（仅当命中官方恢复日期/订阅横幅时做短暂非持久化切号，避免写入 6h/7d 持久化冷却）。
-func (s *Server) confirmQuotaExhausted(ctx context.Context, acct config.Account, quotaMsg string) quotaConfirmStatus {
+// chatQuotaState 适用于普通对话的额度窗口核验结论。
+type chatQuotaState uint8
+
+const (
+	chatQuotaUnknown    chatQuotaState = iota // 无适用于对话的有效窗口（如免费号不暴露窗口），归属无法确认
+	chatQuotaAvailable                        // 所有适用窗口仍有余量
+	chatQuotaAmbiguous                        // 部分适用窗口耗尽 / 与 quota_remaining_amount 矛盾 / 恢复时间不可验证
+	chatQuotaExhausted                        // 全部适用窗口耗尽，恢复时间 = 最早的窗口 end_time
+)
+
+const maxQuotaCooldown = 7 * 24 * time.Hour
+
+// classifyChatQuota 只用「适用于当前对话且仍然有效」的额度窗口判断账号是否真实耗尽，
+// 并以这些窗口中最早的 end_time 作为可验证的恢复时间（与回复正文里声称的日期无关）。
+func classifyChatQuota(q quotaResult, now time.Time) (chatQuotaState, time.Duration) {
+	nowMs := now.UnixMilli()
+	applicable := 0
+	exhausted := 0
+	earliestEnd := int64(0)
+	missingEnd := false
+	for _, w := range q.windows {
+		if !w.applicable(nowMs) {
+			continue
+		}
+		applicable++
+		if w.Used < w.Total {
+			continue
+		}
+		exhausted++
+		if w.EndMs <= 0 {
+			missingEnd = true
+			continue
+		}
+		if earliestEnd == 0 || w.EndMs < earliestEnd {
+			earliestEnd = w.EndMs
+		}
+	}
+	switch {
+	case applicable == 0:
+		return chatQuotaUnknown, 0
+	case exhausted == 0:
+		return chatQuotaAvailable, 0
+	case exhausted < applicable:
+		return chatQuotaAmbiguous, 0
+	case q.hasRemainingAmount && q.remainingAmount > 0:
+		return chatQuotaAmbiguous, 0
+	case missingEnd || earliestEnd <= nowMs:
+		return chatQuotaAmbiguous, 0
+	}
+	d := time.Duration(earliestEnd-nowMs) * time.Millisecond
+	if d > maxQuotaCooldown {
+		d = maxQuotaCooldown
+	}
+	return chatQuotaExhausted, d
+}
+
+// isStrongQuotaBanner 正文带恢复时间或订阅引导，属于强特征官方横幅（仍需接口核验后才可写长冷却）。
+func isStrongQuotaBanner(s string) bool {
+	return strings.Contains(s, "开通订阅畅享更多额度") || reQuotaRecover.MatchString(s)
+}
+
+// confirmQuotaExhausted 在写入任何冷却之前调用豆包可信额度接口核验：
+// - 适用于对话的有效窗口均有余量 → quotaNotExhausted（普通回答，绝不冷却/切号）；
+// - 适用窗口全部耗尽且 end_time 可验证 → quotaConfirmed，返回以最早 end_time 计算的冷却时长；
+// - 接口不可达、窗口归属无法确认（含无关额度组耗尽、部分窗口耗尽）或恢复时间不可验证 →
+//   仅强特征横幅返回 quotaUnverified（短暂、非持久化），否则按普通回答放行。
+func (s *Server) confirmQuotaExhausted(ctx context.Context, acct config.Account, quotaMsg string) (quotaConfirmStatus, time.Duration) {
 	if !isQuotaExhaustedText(quotaMsg) {
-		return quotaNotExhausted
+		return quotaNotExhausted, 0
 	}
 	if acct.Name == "" || acct.Cookie == "" {
-		return quotaNotExhausted
+		return quotaNotExhausted, 0
 	}
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	q, err := s.queryAccountQuota(qctx, acct)
-	if err == nil && q.Total > 0 {
-		exhausted := q.Remaining <= 0
-		if !exhausted {
-			for _, g := range q.Groups {
-				if g.Total > 0 && g.Used >= g.Total {
-					exhausted = true
-					break
-				}
-			}
-		}
-		if exhausted {
-			return quotaConfirmed
-		}
-		logf("quota_text_false_positive acct=%s remaining=%.2f total=%.2f text=%s", acct.Name, q.Remaining, q.Total, truncate(quotaMsg, 80))
-		return quotaNotExhausted
+	state := chatQuotaUnknown
+	var cd time.Duration
+	if err == nil {
+		state, cd = classifyChatQuota(q, time.Now())
 	}
-	// 上游额度接口不可达或无结构化配额数据时：仅当命中强特征官方横幅（含恢复时间或开通订阅引导）才临时切号，且绝不写持久化长冷却
-	if strings.Contains(quotaMsg, "开通订阅畅享更多额度") || reQuotaRecover.MatchString(quotaMsg) {
-		return quotaUnverified
+	switch state {
+	case chatQuotaExhausted:
+		return quotaConfirmed, cd
+	case chatQuotaAvailable:
+		logf("quota_text_false_positive acct=%s text=%s", acct.Name, truncate(quotaMsg, 80))
+		return quotaNotExhausted, 0
 	}
-	return quotaNotExhausted
+	if isStrongQuotaBanner(quotaMsg) {
+		return quotaUnverified, 0
+	}
+	return quotaNotExhausted, 0
 }
 
 // applyQuotaDecision 根据可信核验结果决定是否冷却与切号；返回 true 表示需要切号重试（且不应把该响应回传客户端）。
 func (s *Server) applyQuotaDecision(ctx context.Context, acct config.Account, convKey, quotaMsg string) bool {
-	switch s.confirmQuotaExhausted(ctx, acct, quotaMsg) {
+	status, cd := s.confirmQuotaExhausted(ctx, acct, quotaMsg)
+	switch status {
 	case quotaConfirmed:
-		cd := parseQuotaCooldown(quotaMsg, time.Now())
 		s.pool.NoteQuotaExhausted(acct.Name, cd, truncate(quotaMsg, 120))
 		s.pool.UnbindSticky(convKey)
 		s.deleteConv(convKey)
 		agentDelete(convKey)
-		logf("quota_exhausted_confirmed acct=%s cooldown=%s msg=%s", acct.Name, cd.Round(time.Minute), truncate(quotaMsg, 100))
+		logf("quota_exhausted_confirmed acct=%s cooldown=%s source=quota_window_end_time msg=%s", acct.Name, cd.Round(time.Minute), truncate(quotaMsg, 100))
 		return true
 	case quotaUnverified:
-		// 仅文本命中且未能通过额度接口核实：只记短暂内存冷却（不落盘 pool_state.json、不写 6h/7d 长冷却），并允许本次无感换号
+		// 窗口归属或恢复时间无法确认：只记短暂内存冷却（不落盘 pool_state.json、不写长冷却），并允许本次无感换号
 		s.pool.NoteOverloadWithReason(acct.Name, truncate(quotaMsg, 120))
 		s.pool.UnbindSticky(convKey)
 		s.deleteConv(convKey)

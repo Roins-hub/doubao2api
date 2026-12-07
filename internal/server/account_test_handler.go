@@ -160,17 +160,17 @@ func (s *Server) adminTestAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	quotaStatus := quotaNotExhausted
+	var quotaCD time.Duration
 	if !sink.hasReason && isQuotaExhaustedText(reply) {
-		quotaStatus = s.confirmQuotaExhausted(ctx, acct, reply)
+		quotaStatus, quotaCD = s.confirmQuotaExhausted(ctx, acct, reply)
 	}
 	quotaOut := quotaStatus == quotaConfirmed || quotaStatus == quotaUnverified
 	bad := quotaOut || strings.Contains(reply, "出了点问题") || strings.Contains(reply, "稍后重试") || strings.Contains(reply, "系统繁忙")
 	errMsg := ""
 	switch quotaStatus {
 	case quotaConfirmed:
-		cd := parseQuotaCooldown(reply, time.Now())
-		s.pool.NoteQuotaExhausted(name, cd, truncate(reply, 120))
-		errMsg = "账号额度已用完（已自动冷却）: " + truncate(reply, 120)
+		s.pool.NoteQuotaExhausted(name, quotaCD, truncate(reply, 120))
+		errMsg = "账号额度已用完（已按额度窗口恢复时间冷却）: " + truncate(reply, 120)
 	case quotaUnverified:
 		s.pool.NoteOverloadWithReason(name, truncate(reply, 120))
 		errMsg = "疑似账号额度已用完（未通过额度接口核实，已短暂冷却）: " + truncate(reply, 120)

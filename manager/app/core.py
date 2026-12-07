@@ -6,6 +6,7 @@
 import json
 import os
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,6 +19,22 @@ ACCOUNTS_FILE = os.environ.get(
     "ACCOUNTS_FILE", "/opt/doubao2api/accounts.json"
 )
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "panel.db"))
+CONFIG_LOCK = threading.Lock()
+
+
+def update_config_json(mutator):
+    """线程安全地读写并原子替换 config.json，防止并发操作互相覆盖。"""
+    cfg_path = os.environ.get("DOUBAO2API_CONFIG", "/data/config.json")
+    with CONFIG_LOCK:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        res = mutator(cfg)
+        tmp_path = f"{cfg_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp_path, cfg_path)
+        return res
 
 
 # ---------------- 数据库 ----------------

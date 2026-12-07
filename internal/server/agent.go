@@ -68,8 +68,6 @@ type agentSession struct {
 var (
 	agentMu   sync.Mutex
 	agentSess = map[string]*agentSession{}
-	// convKey -> 本轮请求使用的 unique_key（同时充当 agent_id）
-	agentKeyByConv sync.Map
 )
 
 // agentBridgeEnabled 默认开启（按需求）：把工作模式的 cmd_call 桥接成 OpenAI tool_calls。
@@ -410,7 +408,16 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 				logf("agent_ack_giveup base=%d", base)
 				return pendingCall{}, false
 			}
-			time.Sleep(300 * time.Millisecond)
+			tm := time.NewTimer(300 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return pendingCall{}, false
+			case <-done:
+				tm.Stop()
+				return pendingCall{}, false
+			case <-tm.C:
+			}
 			continue
 		}
 		errs = 0
@@ -497,6 +504,9 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	}()
 
 	streamBody, quotaMsg := peekStreamForQuotaTimed(ctx, resp.Body, s.getAgentPeekTimeout())
+	if closer, ok := streamBody.(io.Closer); ok {
+		defer closer.Close()
+	}
 	if quotaMsg != "" {
 		close(done)
 		<-pollDone
@@ -523,7 +533,10 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	created := opt.started.Unix()
 	model := opt.displayModel
 
-	sk := &sink{ch: make(chan ev, 64)}
+	stopSink := make(chan struct{})
+	defer close(stopSink)
+
+	sk := &sink{ch: make(chan ev, 64), done: stopSink}
 	go func() {
 		defer close(sk.ch)
 		if err := doubao.Pump(streamBody, sk); err != nil && err != io.EOF {
@@ -637,7 +650,7 @@ finish:
 		fin := "tool_calls"
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
 		if opt.includeUsage {
-			compTok := estimateTokens(sk.final.String() + sk.reason.String())
+			compTok := estimateTokens(sk.final.String() + sk.reason.String() + pc.Name + pc.Arguments())
 			writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
 				"prompt_tokens":     opt.promptTokens,
 				"completion_tokens": compTok,

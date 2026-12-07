@@ -72,6 +72,7 @@ func (s *Server) adminReload(w http.ResponseWriter, r *http.Request) {
 	added := []string{}
 	updated := []string{}
 	removed := []string{}
+	toEnable := []string{}
 	seen := map[string]bool{}
 
 	s.mu.Lock()
@@ -93,7 +94,7 @@ func (s *Server) adminReload(w http.ResponseWriter, r *http.Request) {
 				s.pool.SetPriority(a.Name, a.Priority)
 				updated = append(updated, a.Name)
 				if cookieChanged {
-					s.pool.Enable(a.Name)
+					toEnable = append(toEnable, a.Name)
 				}
 			}
 			continue
@@ -107,11 +108,17 @@ func (s *Server) adminReload(w http.ResponseWriter, r *http.Request) {
 		if !seen[name] {
 			delete(s.accs, name)
 			delete(s.fromFile, name)
-			s.pool.Remove(name)
 			removed = append(removed, name)
 		}
 	}
 	s.mu.Unlock()
+
+	for _, name := range toEnable {
+		s.pool.Enable(name)
+	}
+	for _, name := range removed {
+		s.pool.Remove(name)
+	}
 
 	logf("admin_reload file=%s added=%d updated=%d removed=%d total=%d", path, len(added), len(updated), len(removed), s.pool.Len())
 	writeJSON(w, http.StatusOK, map[string]any{

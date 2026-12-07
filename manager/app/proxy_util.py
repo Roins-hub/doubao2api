@@ -58,14 +58,13 @@ def get_global_proxy() -> str:
 
 def set_global_proxy(raw_proxy: str) -> dict:
     proxy = validate_proxy_url(raw_proxy)
-    p = _cfg_path()
-    cfg = json.loads(p.read_text(encoding="utf-8"))
-    up = dict(cfg.get("upstream") or {})
-    up["proxy"] = proxy
-    cfg["upstream"] = up
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+
+    def _mutate(cfg: dict) -> None:
+        up = dict(cfg.get("upstream") or {})
+        up["proxy"] = proxy
+        cfg["upstream"] = up
+
+    core.update_config_json(_mutate)
     gw_res = core.gw_json("POST", "/admin/proxy", {"proxy": proxy})
     return {"ok": True, "proxy": proxy, "masked": mask_proxy(proxy), "gateway": gw_res}
 

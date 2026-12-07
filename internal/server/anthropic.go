@@ -15,8 +15,7 @@ import (
 )
 
 // Anthropic Messages API（POST /v1/messages）兼容层：
-// 支持流式 / 非流式文本与 thinking 块、max_tokens 输出上限、x-api-key 鉴权及 Anthropic 错误体。
-// 说明：目前仅支持文本/思考对话（stop_reason 为 end_turn 或 max_tokens），暂不支持 tool_use。
+// 支持流式 / 非流式文本、thinking 与 tool_use 块、max_tokens 输出上限、x-api-key 鉴权及 Anthropic 错误体。
 
 type anthropicRequest struct {
 	Model     string          `json:"model"`
@@ -445,8 +444,9 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 	}
 
 finish:
+	var rawToolCalls []doubao.ParsedToolCall
 	var toolCalls []doubao.ParsedToolCall
-	if toolFilter != nil {
+	if toolFilter != nil && !hitMaxTokens {
 		rem, calls := toolFilter.Flush()
 		if rem != "" {
 			part, cut := applyBudget(rem)
@@ -463,9 +463,18 @@ finish:
 				hitMaxTokens = true
 			}
 		}
-		toolCalls = calls
+		rawToolCalls = calls
+		if hitMaxTokens {
+			toolCalls = nil
+		} else {
+			var tcCut bool
+			toolCalls, usedRunes, tcCut = filterToolCallsByBudget(calls, maxRunes, usedRunes)
+			if tcCut {
+				hitMaxTokens = true
+			}
+		}
 	}
-	if !wrote && len(toolCalls) == 0 && emittedText.Len() == 0 && emittedReason.Len() == 0 {
+	if !wrote && len(toolCalls) == 0 && emittedText.Len() == 0 && emittedReason.Len() == 0 && !hitMaxTokens {
 		openBlock("text")
 		writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
 			"type": "content_block_delta", "index": curIdx,
@@ -498,14 +507,19 @@ finish:
 		})
 	}
 	stopReason := "end_turn"
-	if len(toolCalls) > 0 {
-		stopReason = "tool_use"
-	} else if hitMaxTokens {
+	if hitMaxTokens {
 		stopReason = "max_tokens"
+	} else if len(toolCalls) > 0 {
+		stopReason = "tool_use"
 	}
-	outTok := estimateTokens(emittedText.String() + emittedReason.String())
-	if opt.maxTokens > 0 && outTok > opt.maxTokens {
-		outTok = opt.maxTokens
+	outTok := estimateTokens(emittedText.String() + emittedReason.String() + toolCallsPayloadText(toolCalls))
+	if hitMaxTokens && opt.maxTokens > 0 {
+		if att := estimateTokens(emittedText.String() + emittedReason.String() + toolCallsPayloadText(rawToolCalls)); att > outTok {
+			outTok = att
+		}
+		if outTok > opt.maxTokens {
+			outTok = opt.maxTokens
+		}
 	}
 	writeAnthropicEvent(w, fl, "message_delta", map[string]any{
 		"type":  "message_delta",
@@ -515,7 +529,7 @@ finish:
 	writeAnthropicEvent(w, fl, "message_stop", map[string]any{"type": "message_stop"})
 
 	chars := utf8.RuneCountInString(emittedText.String())
-	if chars == 0 && len(toolCalls) == 0 {
+	if chars == 0 && len(toolCalls) == 0 && !hitMaxTokens {
 		s.deleteConv(convKey)
 	}
 	s.checkPostStreamQuota(acct, convKey, emittedText.String())
@@ -557,15 +571,24 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		writeAnthropicErr(w, http.StatusBadGateway, "上游流未收到结束事件即关闭 (unexpected EOF)")
 		return http.StatusBadGateway, false
 	}
-	text := sk.final.String()
-	if text == "" {
-		text = briefFallback
+	rawText := sk.final.String()
+	if rawText == "" {
+		rawText = briefFallback
 	}
-	reasoning := sk.reason.String()
-	if text == "" && reasoning == "" {
+	rawReason := sk.reason.String()
+	if rawText == "" && rawReason == "" {
 		writeAnthropicErr(w, http.StatusBadGateway, "上游没有返回内容")
 		return http.StatusBadGateway, false
 	}
+
+	text := rawText
+	var rawCalls []doubao.ParsedToolCall
+	if len(opt.tools) > 0 && opt.toolChoice != "none" {
+		text, rawCalls = doubao.ExtractToolCalls(text, opt.tools, "toolu_")
+	}
+	extractedText := text
+	reasoning := rawReason
+	toolCalls := rawCalls
 
 	stopReason := "end_turn"
 	if maxRunes := maxRunesForTokens(opt.maxTokens); maxRunes > 0 {
@@ -575,20 +598,25 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		rem -= rUsed
 		if rCut {
 			text = ""
+			toolCalls = nil
 			stopReason = "max_tokens"
 		} else {
-			tPart, _, tCut := takeRunes(text, rem)
+			tPart, tUsed, tCut := takeRunes(text, rem)
 			text = tPart
+			rem -= tUsed
 			if tCut {
+				toolCalls = nil
 				stopReason = "max_tokens"
+			} else if len(rawCalls) > 0 {
+				var tcCut bool
+				toolCalls, _, tcCut = filterToolCallsByBudget(rawCalls, maxRunes, maxRunes-rem)
+				if tcCut {
+					stopReason = "max_tokens"
+				}
 			}
 		}
 	}
 
-	var toolCalls []doubao.ParsedToolCall
-	if len(opt.tools) > 0 && opt.toolChoice != "none" {
-		text, toolCalls = doubao.ExtractToolCalls(text, opt.tools, "toolu_")
-	}
 	content := make([]map[string]any, 0, 2+len(toolCalls))
 	if reasoning != "" {
 		content = append(content, map[string]any{"type": "thinking", "thinking": reasoning})
@@ -608,12 +636,20 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 			"input": inp,
 		})
 	}
-	if len(toolCalls) > 0 {
+	if stopReason != "max_tokens" && len(toolCalls) > 0 {
 		stopReason = "tool_use"
 	}
-	outTok := estimateTokens(text + reasoning)
-	if opt.maxTokens > 0 && outTok > opt.maxTokens {
-		outTok = opt.maxTokens
+	outTok := estimateTokens(text + reasoning + toolCallsPayloadText(toolCalls))
+	if stopReason == "max_tokens" && opt.maxTokens > 0 {
+		if att := estimateTokens(extractedText + rawReason + toolCallsPayloadText(rawCalls)); att > outTok {
+			outTok = att
+		}
+		if outTok > opt.maxTokens {
+			outTok = opt.maxTokens
+		}
+	}
+	if acct != "" {
+		w.Header().Set("X-Doubao-Account", acct)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":            "msg_" + shortHash(convKey+newUUID()),
@@ -629,6 +665,7 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		},
 	})
 	chars := utf8.RuneCountInString(text)
+	s.checkPostStreamQuota(acct, convKey, rawText)
 	logf("ok acct=%s model=%s proto=anthropic stream=false stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)

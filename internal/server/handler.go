@@ -174,7 +174,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyCORS(w http.ResponseWriter, r *http.Request) bool {
-	if !strings.HasPrefix(r.URL.Path, "/v1/") || !s.cfg.CORSEnabled() {
+	if (!strings.HasPrefix(r.URL.Path, "/v1/") && r.URL.Path != "/responses") || !s.cfg.CORSEnabled() {
 		return false
 	}
 	origin := r.Header.Get("Origin")
@@ -403,11 +403,16 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return raw, true
 }
 
-func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string) ([]byte, error) {
-	return s.buildChatBodyWithBudget(s.modelsSnapshot(), req, baseModel, modelKey, effort, convID, uk, acct, images, tools, toolChoice, 0)
+func (s *Server) shouldUseAgentBridge(req *doubao.ChatRequest, opt chatDispatchOpts) bool {
+	useClientTools := len(opt.tools) > 0 && opt.toolChoice != "none"
+	return opt.emit == nil && s.agentBridgeEnabled() && req.Stream && !useClientTools
 }
 
-func (s *Server) buildChatBodyWithBudget(snap *modelSnapshot, req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string, maxHistoryRunes int) ([]byte, error) {
+func (s *Server) buildChatBody(req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string) ([]byte, error) {
+	return s.buildChatBodyWithBudget(s.modelsSnapshot(), req, baseModel, modelKey, effort, convID, uk, acct, images, tools, toolChoice, 0, false)
+}
+
+func (s *Server) buildChatBodyWithBudget(snap *modelSnapshot, req *doubao.ChatRequest, baseModel, modelKey, effort, convID, uk string, acct config.Account, images []doubao.UploadedImage, tools []doubao.ToolDef, toolChoice string, maxHistoryRunes int, agentTools bool) ([]byte, error) {
 	if snap == nil {
 		snap = s.modelsSnapshot()
 	}
@@ -424,7 +429,6 @@ func (s *Server) buildChatBodyWithBudget(snap *modelSnapshot, req *doubao.ChatRe
 	if devID == "" {
 		devID = s.firstDeviceID()
 	}
-	useClientTools := len(tools) > 0 && toolChoice != "none"
 	return doubao.BuildBody(req, modelKey, doubao.BuildOptions{
 		BotID:           s.cfg.WorkMode.BotID,
 		ModeID:          s.cfg.WorkMode.ModeID,
@@ -439,7 +443,7 @@ func (s *Server) buildChatBodyWithBudget(snap *modelSnapshot, req *doubao.ChatRe
 		WorkMode:        s.cfg.WorkMode.Enabled,
 		ConversationID:  convID,
 		UniqueKey:       uk,
-		AgentTools:      s.agentBridgeEnabled() && !useClientTools,
+		AgentTools:      agentTools,
 		Flatten:         s.cfg.Upstream.FlattenHistory,
 		MaxHistoryRunes: maxHistoryRunes,
 		Images:          images,
@@ -534,8 +538,10 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 	convKey := conversationKey(req, raw)
 	st := s.getConv(convKey)
 
+	useAgentBridge := s.shouldUseAgentBridge(req, opt)
+
 	// 先校验请求体合法性，避免参数错误时被吞成 503
-	probeBody, err := s.buildChatBodyWithBudget(snap, req, opt.baseModel, modelKey, opt.effort, "", "probe", config.Account{}, nil, opt.tools, opt.toolChoice, 0)
+	probeBody, err := s.buildChatBodyWithBudget(snap, req, opt.baseModel, modelKey, opt.effort, "", "probe", config.Account{}, nil, opt.tools, opt.toolChoice, 0, useAgentBridge)
 	if err != nil {
 		replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 		return
@@ -627,7 +633,6 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 			convID = st.ConversationID
 		}
 		uk := newUUID()
-		agentKeyByConv.Store(convKey, uk)
 
 		var uploadedImgs []doubao.UploadedImage
 		imgsToUpload := allImgInputs
@@ -647,7 +652,7 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 			}
 		}
 
-		body, err := s.buildChatBodyWithBudget(snap, req, opt.baseModel, modelKey, opt.effort, convID, uk, acct, uploadedImgs, opt.tools, opt.toolChoice, maxHistoryRunes)
+		body, err := s.buildChatBodyWithBudget(snap, req, opt.baseModel, modelKey, opt.effort, convID, uk, acct, uploadedImgs, opt.tools, opt.toolChoice, maxHistoryRunes, useAgentBridge)
 		if err != nil {
 			replyErr(w, r, http.StatusBadRequest, err.Error(), "bad_request", "invalid_request_error")
 			return
@@ -770,8 +775,7 @@ func (s *Server) doUpstreamPost(ctx context.Context, w http.ResponseWriter, r *h
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.ChatRequest,
 	body []byte, acct config.Account, convKey, uk string, opt chatDispatchOpts) (int, bool, string) {
 
-	useClientTools := len(opt.tools) > 0 && opt.toolChoice != "none"
-	if opt.emit == nil && s.agentBridgeEnabled() && req.Stream && !useClientTools {
+	if s.shouldUseAgentBridge(req, opt) {
 		return s.forwardAgentWithTools(w, r, req, body, acct, convKey, uk, opt)
 	}
 
@@ -856,7 +860,10 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 	fl, _ := w.(http.Flusher)
 	w.WriteHeader(http.StatusOK)
 
-	sk := &sink{ch: make(chan ev, 64)}
+	stopSink := make(chan struct{})
+	defer close(stopSink)
+
+	sk := &sink{ch: make(chan ev, 64), done: stopSink}
 	go func() {
 		defer close(sk.ch)
 		if err := doubao.Pump(body, sk); err != nil && err != io.EOF {
@@ -932,7 +939,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 				}
 				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{}, &finishReason, nil)
 				if opt.includeUsage {
-					compTok := estimateTokens(sk.final.String() + sk.reason.String())
+					compTok := estimateTokens(sk.final.String() + sk.reason.String() + toolCallsPayloadText(toolCalls))
 					writeOpenAIChunk(w, fl, id, created, opt.displayModel, nil, nil, map[string]any{
 						"prompt_tokens":     opt.promptTokens,
 						"completion_tokens": compTok,
@@ -1002,6 +1009,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, req *doubao.ChatRequest, acct string, opt chatDispatchOpts) (int, bool) {
 	sk := &sink{ch: make(chan ev, 256)}
 	var briefFallback string
+	sawFinish := false
 	done := make(chan struct{})
 	go func() {
 		for e := range sk.ch {
@@ -1009,6 +1017,7 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 			case evConv:
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
+				sawFinish = true
 				if e.brief != "" && briefFallback == "" {
 					briefFallback = e.brief
 				}
@@ -1023,10 +1032,16 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 		writeErr(w, http.StatusBadGateway, "上游流读取失败: "+err.Error(), "upstream_stream_error", "api_error")
 		return http.StatusBadGateway, false
 	}
-	text := sk.final.String()
-	if text == "" {
-		text = briefFallback
+	if !sawFinish {
+		logf("pump_eof_without_finish acct=%s proto=openai stream=false", acct)
+		writeErr(w, http.StatusBadGateway, "上游流未收到结束事件即关闭 (unexpected EOF)", "upstream_stream_error", "api_error")
+		return http.StatusBadGateway, false
 	}
+	rawText := sk.final.String()
+	if rawText == "" {
+		rawText = briefFallback
+	}
+	text := rawText
 	reasoning := sk.reason.String()
 	if text == "" && reasoning == "" {
 		writeErr(w, http.StatusBadGateway, "上游没有返回内容", "empty_response", "api_error")
@@ -1063,7 +1078,7 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 			msg["reasoning_content"] = reasoning
 		}
 	}
-	compTok := estimateTokens(text + reasoning)
+	compTok := estimateTokens(text + reasoning + toolCallsPayloadText(toolCalls))
 	resp := map[string]any{
 		"id":                 "chatcmpl-" + shortHash(convKey+newUUID()),
 		"object":             "chat.completion",
@@ -1086,6 +1101,7 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 	}
 	writeJSON(w, http.StatusOK, resp)
 	chars := utf8.RuneCountInString(text)
+	s.checkPostStreamQuota(acct, convKey, rawText)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	logf("ok acct=%s model=%s stream=false latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)

@@ -150,6 +150,10 @@ func (s *Server) openaiResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error(), "bad_json", "invalid_request_error")
 		return
 	}
+	if rreq.MaxOutputTokens < 0 {
+		writeErr(w, http.StatusBadRequest, "max_output_tokens 不能为负数", "bad_request", "invalid_request_error")
+		return
+	}
 	snap := s.modelsSnapshot()
 	mod := snap.ParseModelModifiers(rreq.Model, s.cfg.ReasoningMode)
 	if !snap.ModelEnabled(mod.baseModel) {
@@ -478,7 +482,8 @@ loop:
 	for !hitMaxTokens {
 		select {
 		case <-r.Context().Done():
-			return http.StatusOK, false
+			logf("client_gone acct=%s proto=responses elapsed=%s", acct, time.Since(opt.started).Round(time.Millisecond))
+			return 0, false
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			if fl != nil {
@@ -792,6 +797,7 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
 		text, rawCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
 	}
+	extractedText := text
 	reasoning := rawReason
 	toolCalls := rawCalls
 	respStatus := "completed"
@@ -828,7 +834,7 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	reasonTok := estimateTokens(reasoning)
 	outTok := estimateTokens(text + reasoning + toolCallsPayloadText(toolCalls))
 	if respStatus == "incomplete" && opt.maxTokens > 0 {
-		if att := estimateTokens(rawText + rawReason + toolCallsPayloadText(rawCalls)); att > outTok {
+		if att := estimateTokens(extractedText + rawReason + toolCallsPayloadText(rawCalls)); att > outTok {
 			outTok = att
 		}
 		if outTok > opt.maxTokens {
@@ -844,7 +850,7 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	writeJSON(w, http.StatusOK, buildResponseObject(respID, opt.displayModel, respStatus, time.Now().Unix(), msgID, text, opt.promptTokens, outTok, reasonTok, toolCalls...))
 
 	chars := utf8.RuneCountInString(text)
-	s.checkPostStreamQuota(acct, convKey, text)
+	s.checkPostStreamQuota(acct, convKey, rawText)
 	logf("ok acct=%s model=%s proto=responses stream=false status=%s latency=%s chars=%d", acct, opt.displayModel, respStatus, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)

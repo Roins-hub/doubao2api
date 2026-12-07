@@ -398,43 +398,38 @@ def models_toggle(model_id: str, body: ModelToggleIn):
     mid = (model_id or "").strip()
     if not mid:
         raise HTTPException(400, "缺少模型名")
-    cfg_path = os.environ.get("DOUBAO2API_CONFIG", "/data/config.json")
+
+    def _mutate(cfg: dict) -> str:
+        models_list = list(cfg.get("models") or [])
+        if mid not in models_list:
+            raise HTTPException(404, f"模型不存在: {mid}")
+        params = dict(cfg.get("model_params") or {})
+        entry = dict(params.get(mid) or {})
+        entry["enabled"] = bool(body.enabled)
+        params[mid] = entry
+        cfg["model_params"] = params
+        # 如果停用的是当前默认模型，自动切换默认模型到首个启用的模型
+        if not body.enabled and cfg.get("default_model") == mid:
+            for cand in models_list:
+                cp = params.get(cand) or {}
+                if cp.get("enabled", True):
+                    cfg["default_model"] = cand
+                    break
+        return str(cfg.get("default_model") or "")
+
     try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
+        default_model = core.update_config_json(_mutate)
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(500, f"读取配置失败: {exc}")
-
-    models_list = list(cfg.get("models") or [])
-    if mid not in models_list:
-        raise HTTPException(404, f"模型不存在: {mid}")
-
-    params = dict(cfg.get("model_params") or {})
-    entry = dict(params.get(mid) or {})
-    entry["enabled"] = bool(body.enabled)
-    params[mid] = entry
-    cfg["model_params"] = params
-
-    # 如果停用的是当前默认模型，自动切换默认模型到首个启用的模型
-    if not body.enabled and cfg.get("default_model") == mid:
-        for cand in models_list:
-            cp = params.get(cand) or {}
-            if cp.get("enabled", True):
-                cfg["default_model"] = cand
-                break
-
-    tmp_path = cfg_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp_path, cfg_path)
+        raise HTTPException(500, f"读写配置失败: {exc}")
 
     reload_res = core.gw_json("POST", "/admin/reload-models")
     return {
         "ok": True,
         "id": mid,
         "enabled": bool(body.enabled),
-        "default_model": cfg.get("default_model", ""),
+        "default_model": default_model,
         "reload": reload_res,
     }
 
@@ -533,12 +528,12 @@ def settings():
 
 # ---------------- 扫码 ----------------
 @app.post("/api/qr")
-def qr_start():
+def legacy_qr_start():
     return core.gw_json("POST", "/admin/accounts/qr")
 
 
 @app.get("/api/qr/{qid}")
-def qr_poll(qid: str):
+def legacy_qr_poll(qid: str):
     return core.gw_json("GET", "/admin/accounts/qr?id=" + urllib.parse.quote(qid, safe=""))
 
 

@@ -235,40 +235,37 @@ def sync_upstream_models() -> dict:
     if not models:
         raise RuntimeError("上游未返回任何豆包工作模型，保留原有配置")
 
-    cfg_path = Path(os.environ.get("DOUBAO2API_CONFIG", "/data/config.json"))
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    def _mutate(cfg: dict) -> tuple[list[str], list[str]]:
+        old_models = list(cfg.get("models") or [])
+        new_models: list[str] = []
+        aliases = dict(cfg.get("model_aliases") or {})
+        params = dict(cfg.get("model_params") or {})
 
-    old_models = list(cfg.get("models") or [])
-    new_models: list[str] = []
-    aliases = dict(cfg.get("model_aliases") or {})
-    params = dict(cfg.get("model_params") or {})
+        for m in models:
+            mid = m["id"]
+            if mid not in new_models:
+                new_models.append(mid)
+            aliases[mid] = m["key"]
+            # Also allow calling by raw upstream key or display-like aliases
+            aliases[m["key"]] = m["key"]
+            prev_p = dict(params.get(mid) or {})
+            prev_p.update({
+                "display": m["display"],
+                "item_id": m["item_id"],
+                "memory_profile": m["memory_profile"],
+                "total_window_size": m["total_window_size"],
+                "ratio": m["ratio"],
+                "reasoning_levels": m["reasoning_levels"],
+                "default_effort": m["default_effort"],
+            })
+            params[mid] = prev_p
 
-    for m in models:
-        mid = m["id"]
-        if mid not in new_models:
-            new_models.append(mid)
-        aliases[mid] = m["key"]
-        # Also allow calling by raw upstream key or display-like aliases
-        aliases[m["key"]] = m["key"]
-        prev_p = dict(params.get(mid) or {})
-        prev_p.update({
-            "display": m["display"],
-            "item_id": m["item_id"],
-            "memory_profile": m["memory_profile"],
-            "total_window_size": m["total_window_size"],
-            "ratio": m["ratio"],
-            "reasoning_levels": m["reasoning_levels"],
-            "default_effort": m["default_effort"],
-        })
-        params[mid] = prev_p
+        cfg["models"] = new_models
+        cfg["model_aliases"] = aliases
+        cfg["model_params"] = params
+        return old_models, new_models
 
-    cfg["models"] = new_models
-    cfg["model_aliases"] = aliases
-    cfg["model_params"] = params
-
-    tmp = cfg_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cfg_path)
+    old_models, new_models = core.update_config_json(_mutate)
 
     reload_res = core.gw_json("POST", "/admin/reload-models")
     added = [x for x in new_models if x not in old_models]

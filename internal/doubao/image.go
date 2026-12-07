@@ -260,7 +260,7 @@ func isPrivateIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+	if !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
@@ -270,8 +270,16 @@ func isPrivateIP(ip net.IP) bool {
 		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
 			return true
 		}
+		if ip4[0] >= 240 {
+			return true
+		}
 	}
 	return false
+}
+
+func isDisallowedHostName(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "" || h == "localhost" || strings.HasSuffix(h, ".local")
 }
 
 func validateRemoteImageURLSyntax(u *url.URL) error {
@@ -282,7 +290,7 @@ func validateRemoteImageURLSyntax(u *url.URL) error {
 		return fmt.Errorf("图片 URL 仅支持 http/https")
 	}
 	host := u.Hostname()
-	if host == "" || strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
+	if isDisallowedHostName(host) {
 		return fmt.Errorf("禁止访问本机或内网图片地址")
 	}
 	if ip := net.ParseIP(host); ip != nil && isPrivateIP(ip) {
@@ -309,7 +317,7 @@ func safeImageDialContext(lookup ipLookupFunc, dial rawDialFunc) rawDialFunc {
 		if err != nil {
 			return nil, fmt.Errorf("图片目标地址非法")
 		}
-		if host == "" || strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
+		if isDisallowedHostName(host) {
 			return nil, fmt.Errorf("禁止访问本机或内网图片地址")
 		}
 		if ip := net.ParseIP(host); ip != nil {

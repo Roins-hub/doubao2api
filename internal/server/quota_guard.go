@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -109,9 +110,36 @@ type readLineRes struct {
 }
 
 type lineChanReader struct {
-	ch  <-chan readLineRes
-	rem []byte
-	err error
+	ch       <-chan readLineRes
+	rem      []byte
+	err      error
+	stopOnce sync.Once
+	stopRead chan struct{}
+}
+
+func (r *lineChanReader) Close() error {
+	r.stopOnce.Do(func() {
+		if r.stopRead != nil {
+			close(r.stopRead)
+		}
+	})
+	return nil
+}
+
+type peekedStreamReader struct {
+	r      io.Reader
+	closer io.Closer
+}
+
+func (p *peekedStreamReader) Read(b []byte) (int, error) {
+	return p.r.Read(b)
+}
+
+func (p *peekedStreamReader) Close() error {
+	if p.closer != nil {
+		return p.closer.Close()
+	}
+	return nil
 }
 
 func (r *lineChanReader) Read(p []byte) (int, error) {
@@ -303,6 +331,8 @@ func peekStreamForQuotaTimed(ctx context.Context, body io.Reader, maxWait time.D
 			case lineCh <- readLineRes{line: line, err: err}:
 			case <-stopRead:
 				return
+			case <-ctx.Done():
+				return
 			}
 			if err != nil {
 				return
@@ -339,7 +369,11 @@ peekLoop:
 		close(stopRead)
 		return nil, quotaMsg
 	}
-	return io.MultiReader(bytes.NewReader(rawBuf.Bytes()), &lineChanReader{ch: lineCh}), ""
+	lcr := &lineChanReader{ch: lineCh, stopRead: stopRead}
+	return &peekedStreamReader{
+		r:      io.MultiReader(bytes.NewReader(rawBuf.Bytes()), lcr),
+		closer: lcr,
+	}, ""
 }
 
 // checkPostStreamQuota 兜底检查：若流结束后正文仍是额度耗尽提示，仍补记账号冷却并解绑粘性会话。

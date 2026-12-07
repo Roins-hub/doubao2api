@@ -20,8 +20,12 @@ func TestSafeImageDialContextBlocksPrivateAndPinsVerifiedIP(t *testing.T) {
 		"100.64.0.1:80",
 		"0.0.0.0:80",
 		"[::1]:80",
+		"255.255.255.255:80",
+		"240.0.0.1:80",
 		"localhost:80",
+		"localhost.:80",
 		"internal.local:443",
+		"internal.local.:443",
 	}
 	dial := safeImageDialContext(nil, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		t.Fatalf("dial should not be called for blocked target %s", addr)

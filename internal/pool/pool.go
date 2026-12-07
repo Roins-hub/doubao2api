@@ -440,9 +440,17 @@ func (p *Pool) BindSticky(conv, name string) {
 	if conv == "" || name == "" {
 		return
 	}
+	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.sticky[conv] = sticky{name: name, at: time.Now()}
+	p.sticky[conv] = sticky{name: name, at: now}
+	if len(p.sticky) > 5000 {
+		for k, v := range p.sticky {
+			if now.Sub(v.at) > p.opt.StickyTTL {
+				delete(p.sticky, k)
+			}
+		}
+	}
 }
 
 // UnbindSticky 解绑。

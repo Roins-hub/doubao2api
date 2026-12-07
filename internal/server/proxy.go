@@ -336,10 +336,26 @@ func (s *Server) adminProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proxyMu.Lock()
+	oldHTTP := s.proxyHTTP
+	oldStream := s.proxyStream
 	s.cfg.Upstream.Proxy = p
 	s.proxyHTTP = map[string]*http.Client{}
 	s.proxyStream = map[string]*http.Client{}
 	s.proxyMu.Unlock()
+	for _, c := range oldHTTP {
+		if c != nil {
+			if tr, ok := c.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
+	}
+	for _, c := range oldStream {
+		if c != nil {
+			if tr, ok := c.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+		}
+	}
 	logf("admin_proxy updated proxy=%s", maskProxy(p))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,

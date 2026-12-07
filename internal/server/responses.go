@@ -203,7 +203,41 @@ func (s *Server) openaiResponses(w http.ResponseWriter, r *http.Request) {
 	s.dispatchChat(w, r, &creq, raw, opt)
 }
 
-func buildResponseObject(respID, model, status string, createdAt int64, itemID, text string, inTok, outTok int, calls ...doubao.ParsedToolCall) map[string]any {
+func toolCallRunes(tc doubao.ParsedToolCall) int {
+	return utf8.RuneCountInString(tc.Name) + utf8.RuneCountInString(string(tc.Arguments))
+}
+
+func toolCallsPayloadText(calls []doubao.ParsedToolCall) string {
+	var b strings.Builder
+	for _, tc := range calls {
+		b.WriteString(tc.Name)
+		b.Write(tc.Arguments)
+	}
+	return b.String()
+}
+
+// filterToolCallsByBudget 按剩余 rune 预算筛选可完整下发的工具调用，
+// 超限时停止继续下发（避免发出超额或截断的不完整可执行工具调用）并标记 truncated=true。
+func filterToolCallsByBudget(calls []doubao.ParsedToolCall, maxRunes, usedRunes int) ([]doubao.ParsedToolCall, int, bool) {
+	if maxRunes <= 0 || len(calls) == 0 {
+		for _, tc := range calls {
+			usedRunes += toolCallRunes(tc)
+		}
+		return calls, usedRunes, false
+	}
+	kept := make([]doubao.ParsedToolCall, 0, len(calls))
+	for _, tc := range calls {
+		cost := toolCallRunes(tc)
+		if usedRunes+cost > maxRunes {
+			return kept, usedRunes, true
+		}
+		usedRunes += cost
+		kept = append(kept, tc)
+	}
+	return kept, usedRunes, false
+}
+
+func buildResponseObject(respID, model, status string, createdAt int64, itemID, text string, inTok, outTok, reasonTok int, calls ...doubao.ParsedToolCall) map[string]any {
 	output := []any{}
 	if itemID != "" {
 		itemStatus := "in_progress"
@@ -251,7 +285,7 @@ func buildResponseObject(respID, model, status string, createdAt int64, itemID, 
 			"input_tokens":          inTok,
 			"input_tokens_details":  map[string]any{"cached_tokens": 0},
 			"output_tokens":         outTok,
-			"output_tokens_details": map[string]any{"reasoning_tokens": 0},
+			"output_tokens_details": map[string]any{"reasoning_tokens": reasonTok},
 			"total_tokens":          inTok + outTok,
 		}
 	}
@@ -296,12 +330,12 @@ func (s *Server) responsesStreamOut(w http.ResponseWriter, r *http.Request, body
 	writeResponsesEvent(w, fl, "response.created", map[string]any{
 		"type":            "response.created",
 		"sequence_number": nextSeq(),
-		"response":        buildResponseObject(respID, opt.displayModel, "in_progress", nowSec, "", "", opt.promptTokens, 0),
+		"response":        buildResponseObject(respID, opt.displayModel, "in_progress", nowSec, "", "", opt.promptTokens, 0, 0),
 	})
 	writeResponsesEvent(w, fl, "response.in_progress", map[string]any{
 		"type":            "response.in_progress",
 		"sequence_number": nextSeq(),
-		"response":        buildResponseObject(respID, opt.displayModel, "in_progress", nowSec, "", "", opt.promptTokens, 0),
+		"response":        buildResponseObject(respID, opt.displayModel, "in_progress", nowSec, "", "", opt.promptTokens, 0, 0),
 	})
 
 	hb := time.Duration(s.cfg.Upstream.HeartbeatSeconds) * time.Second
@@ -551,6 +585,7 @@ loop:
 		}
 	}
 
+	var rawToolCalls []doubao.ParsedToolCall
 	var toolCalls []doubao.ParsedToolCall
 	if toolFilter != nil && !hitMaxTokens {
 		rem, calls := toolFilter.Flush()
@@ -573,11 +608,21 @@ loop:
 				hitMaxTokens = true
 			}
 		}
-		toolCalls = calls
+		rawToolCalls = calls
+		if hitMaxTokens {
+			toolCalls = nil
+		} else {
+			var tcCut bool
+			toolCalls, usedRunes, tcCut = filterToolCallsByBudget(calls, maxRunes, usedRunes)
+			if tcCut {
+				hitMaxTokens = true
+			}
+		}
 	}
 
 	closeReason()
 	fullText := emittedText.String()
+	reasonStr := emittedReason.String()
 	finalStatus := "completed"
 	finalEvent := "response.completed"
 	if hitMaxTokens {
@@ -585,7 +630,7 @@ loop:
 		finalEvent = "response.incomplete"
 	}
 	finalMsgID := ""
-	if msgOpened || len(toolCalls) == 0 {
+	if msgOpened || (len(toolCalls) == 0 && !hitMaxTokens) {
 		openMsg()
 		finalMsgID = msgID
 		writeResponsesEvent(w, fl, "response.output_text.done", map[string]any{
@@ -674,18 +719,27 @@ loop:
 			},
 		})
 	}
-	outTok := estimateTokens(fullText + emittedReason.String())
-	if opt.maxTokens > 0 && outTok > opt.maxTokens {
-		outTok = opt.maxTokens
+	reasonTok := estimateTokens(reasonStr)
+	outTok := estimateTokens(fullText + reasonStr + toolCallsPayloadText(toolCalls))
+	if hitMaxTokens && opt.maxTokens > 0 {
+		if att := estimateTokens(fullText + reasonStr + toolCallsPayloadText(rawToolCalls)); att > outTok {
+			outTok = att
+		}
+		if outTok > opt.maxTokens {
+			outTok = opt.maxTokens
+		}
+	}
+	if reasonTok > outTok {
+		reasonTok = outTok
 	}
 	writeResponsesEvent(w, fl, finalEvent, map[string]any{
 		"type":            finalEvent,
 		"sequence_number": nextSeq(),
-		"response":        buildResponseObject(respID, opt.displayModel, finalStatus, nowSec, finalMsgID, fullText, opt.promptTokens, outTok, toolCalls...),
+		"response":        buildResponseObject(respID, opt.displayModel, finalStatus, nowSec, finalMsgID, fullText, opt.promptTokens, outTok, reasonTok, toolCalls...),
 	})
 
 	chars := utf8.RuneCountInString(fullText)
-	if chars == 0 && len(toolCalls) == 0 {
+	if chars == 0 && len(toolCalls) == 0 && !hitMaxTokens {
 		s.deleteConv(convKey)
 	}
 	s.checkPostStreamQuota(acct, convKey, fullText)
@@ -698,6 +752,7 @@ loop:
 
 type respWholeSink struct {
 	text      strings.Builder
+	reason    strings.Builder
 	brief     string
 	conv      string
 	sec       string
@@ -705,7 +760,7 @@ type respWholeSink struct {
 }
 
 func (c *respWholeSink) OnText(d string)                 { c.text.WriteString(d) }
-func (c *respWholeSink) OnReasoning(string)              {}
+func (c *respWholeSink) OnReasoning(d string)            { c.reason.WriteString(d) }
 func (c *respWholeSink) OnConversation(conv, sec string) { c.conv, c.sec = conv, sec }
 func (c *respWholeSink) OnFinish(_ int, brief string)    { c.sawFinish = true; c.brief = brief }
 
@@ -723,39 +778,70 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	if col.conv != "" {
 		s.setConv(convKey, col.conv, col.sec, acct)
 	}
-	text := col.text.String()
-	if text == "" {
-		text = col.brief
+	rawText := col.text.String()
+	if rawText == "" {
+		rawText = col.brief
 	}
-	if text == "" {
+	rawReason := col.reason.String()
+	if rawText == "" && rawReason == "" {
 		writeErr(w, http.StatusBadGateway, "上游没有返回内容（empty_response）", "empty_response", "api_error")
 		return http.StatusBadGateway, true
 	}
-	var toolCalls []doubao.ParsedToolCall
+	text := rawText
+	var rawCalls []doubao.ParsedToolCall
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
-		text, toolCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
+		text, rawCalls = doubao.ExtractToolCalls(text, opt.tools, "call_")
 	}
+	reasoning := rawReason
+	toolCalls := rawCalls
 	respStatus := "completed"
-	if maxRunes := maxRunesForTokens(opt.maxTokens); maxRunes > 0 && text != "" {
-		part, _, cut := takeRunes(text, maxRunes)
-		text = part
-		if cut {
+	if maxRunes := maxRunesForTokens(opt.maxTokens); maxRunes > 0 {
+		rem := maxRunes
+		rPart, rUsed, rCut := takeRunes(reasoning, rem)
+		reasoning = rPart
+		rem -= rUsed
+		if rCut {
+			text = ""
+			toolCalls = nil
 			respStatus = "incomplete"
+		} else {
+			tPart, tUsed, tCut := takeRunes(text, rem)
+			text = tPart
+			rem -= tUsed
+			if tCut {
+				toolCalls = nil
+				respStatus = "incomplete"
+			} else if len(rawCalls) > 0 {
+				var tcCut bool
+				toolCalls, _, tcCut = filterToolCallsByBudget(rawCalls, maxRunes, maxRunes-rem)
+				if tcCut {
+					respStatus = "incomplete"
+				}
+			}
 		}
 	}
 	respID := "resp_" + shortHash(convKey+newUUID())
 	msgID := ""
-	if text != "" || len(toolCalls) == 0 {
+	if text != "" || (len(toolCalls) == 0 && respStatus == "completed") {
 		msgID = "msg_" + shortHash(newUUID())
 	}
-	outTok := estimateTokens(text)
-	if opt.maxTokens > 0 && outTok > opt.maxTokens {
-		outTok = opt.maxTokens
+	reasonTok := estimateTokens(reasoning)
+	outTok := estimateTokens(text + reasoning + toolCallsPayloadText(toolCalls))
+	if respStatus == "incomplete" && opt.maxTokens > 0 {
+		if att := estimateTokens(rawText + rawReason + toolCallsPayloadText(rawCalls)); att > outTok {
+			outTok = att
+		}
+		if outTok > opt.maxTokens {
+			outTok = opt.maxTokens
+		}
+	}
+	if reasonTok > outTok {
+		reasonTok = outTok
 	}
 	if acct != "" {
 		w.Header().Set("X-Doubao-Account", acct)
 	}
-	writeJSON(w, http.StatusOK, buildResponseObject(respID, opt.displayModel, respStatus, time.Now().Unix(), msgID, text, opt.promptTokens, outTok, toolCalls...))
+	writeJSON(w, http.StatusOK, buildResponseObject(respID, opt.displayModel, respStatus, time.Now().Unix(), msgID, text, opt.promptTokens, outTok, reasonTok, toolCalls...))
 
 	chars := utf8.RuneCountInString(text)
 	s.checkPostStreamQuota(acct, convKey, text)

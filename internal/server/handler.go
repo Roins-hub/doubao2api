@@ -57,6 +57,7 @@ type Server struct {
 	convs               map[string]convState
 	upAt                time.Time
 	transientRetryDelay time.Duration // 单号偶发 5xx 退避重试延迟，<=0 默认 1.5s
+	agentPeekTimeout    time.Duration // Agent Bridge 流首包额度窥探最大等待时限，<=0 默认 2s
 }
 
 type ctxAccountLogKey struct{}
@@ -80,6 +81,13 @@ func (s *Server) getTransientRetryDelay() time.Duration {
 		return s.transientRetryDelay
 	}
 	return 1500 * time.Millisecond
+}
+
+func (s *Server) getAgentPeekTimeout() time.Duration {
+	if s.agentPeekTimeout > 0 {
+		return s.agentPeekTimeout
+	}
+	return 2 * time.Second
 }
 
 func newTransport() *http.Transport {

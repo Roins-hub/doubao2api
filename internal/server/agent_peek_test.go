@@ -1,0 +1,210 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"doubao2api/internal/config"
+)
+
+func TestAgentBridgeToolPollBeforeTextDoesNotDeadlock(t *testing.T) {
+	// 模拟上游在 /chat/completion 仅发 SSE_ACK 后挂起，等待 /alice/office/tool_local/upload_tool_call_result
+	// 收到内部工具（local.workspace.apply）回填后，才输出正文与 SSE_REPLY_END。
+	// 若 forwardAgentWithTools 在 peekStreamForQuota 之后才启动 agentPoll，此处必然永久卡死。
+	toolUploaded := make(chan struct{})
+	var uploadOnce sync.Once
+	var ackServed sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-agent-1\",\"section_id\":\"sec-1\"}}\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case <-toolUploaded:
+		case <-r.Context().Done():
+			return
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for tool upload before text")
+			return
+		}
+		_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: {\"text\":\"工具回填后的正文输出\"}\n\n"))
+		_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1,\"msg_finish_attr\":{\"brief\":\"工具回填后的正文输出\"}}\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+	})
+	mux.HandleFunc("/alice/office/tool_local/msg/ack", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		served := false
+		ackServed.Do(func() { served = true })
+		if !served {
+			_, _ = w.Write([]byte(`{"data":{"msgs":[]}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"msgs": []any{
+					map[string]any{
+						"body": map[string]any{
+							"cmd_call": map[string]any{
+								"id":    "ws_call_1",
+								"name":  "local.workspace.apply",
+								"input": `{"operations":[]}`,
+								"agent_meta": map[string]any{
+									"msg_id":     "msg-ws-1",
+									"sandbox_id": "sb-test-1",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/alice/office/tool_local/upload_tool_call_result", func(w http.ResponseWriter, r *http.Request) {
+		uploadOnce.Do(func() { close(toolUploaded) })
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0}`))
+	})
+	mux.HandleFunc("/alice/office/tool_local/msg/complete", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0}`))
+	})
+
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("DOUBAO2API_REQLOGS", filepath.Join(tmp, "request_logs.jsonl"))
+	t.Setenv("DOUBAO2API_KEYS", filepath.Join(tmp, "keys.json"))
+	t.Setenv("DOUBAO2API_USAGE", filepath.Join(tmp, "usage.jsonl"))
+	t.Setenv("DOUBAO2API_ACCOUNTS", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("DOUBAO2API_POOL_STATE", filepath.Join(tmp, "pool_state.json"))
+
+	cfg := &config.Config{
+		APIKeys:      []string{"tok-test"},
+		DefaultModel: "minimax-m4",
+		Models:       []string{"minimax-m4"},
+		Accounts:     []config.Account{{Name: "acc-1", Cookie: "sessionid=test", DeviceID: "dev-1"}},
+	}
+	cfg.WorkMode.Enabled = true
+	cfg.WorkMode.Workspace = filepath.Join(tmp, "ws")
+	// 保持默认 AgentBridge.Enabled == nil（默认开启）
+	cfg.Upstream.ChatURL = upstream.URL + "/chat/completion"
+	cfg.Upstream.TimeoutSeconds = 10
+	cfg.Upstream.HeartbeatSeconds = 30
+	srv := New(cfg)
+	srv.agentPeekTimeout = 2 * time.Second
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"开始任务"}]}`))
+	req.Header.Set("Authorization", "Bearer tok-test")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "工具回填后的正文输出") {
+		t.Fatalf("expected post-tool text output, got: %s", w.Body.String())
+	}
+}
+
+func TestAgentBridgeIDEToolCallCancelsQuotaPeek(t *testing.T) {
+	// 上游只发 SSE_ACK 不输出正文，同时下发 IDE 工具（Bash）：
+	// 验证 agentPoll 命中后立刻取消预读并返回 OpenAI tool_calls，不会卡死。
+	var ackServed sync.Once
+	mux := http.NewServeMux()
+	mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-ide-1\",\"section_id\":\"sec-1\"}}\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	mux.HandleFunc("/alice/office/tool_local/msg/ack", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		served := false
+		ackServed.Do(func() { served = true })
+		if !served {
+			_, _ = w.Write([]byte(`{"data":{"msgs":[]}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"msgs": []any{
+					map[string]any{
+						"body": map[string]any{
+							"cmd_call": map[string]any{
+								"id":    "call_bash_1",
+								"name":  "Bash",
+								"input": `{"command":"pwd"}`,
+								"agent_meta": map[string]any{
+									"msg_id":     "msg-bash-1",
+									"sandbox_id": "sb-test-2",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	})
+
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("DOUBAO2API_REQLOGS", filepath.Join(tmp, "request_logs.jsonl"))
+	t.Setenv("DOUBAO2API_KEYS", filepath.Join(tmp, "keys.json"))
+	t.Setenv("DOUBAO2API_USAGE", filepath.Join(tmp, "usage.jsonl"))
+	t.Setenv("DOUBAO2API_ACCOUNTS", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("DOUBAO2API_POOL_STATE", filepath.Join(tmp, "pool_state.json"))
+
+	cfg := &config.Config{
+		APIKeys:      []string{"tok-test"},
+		DefaultModel: "minimax-m4",
+		Models:       []string{"minimax-m4"},
+		Accounts:     []config.Account{{Name: "acc-1", Cookie: "sessionid=test", DeviceID: "dev-2"}},
+	}
+	cfg.WorkMode.Enabled = true
+	cfg.Upstream.ChatURL = upstream.URL + "/chat/completion"
+	cfg.Upstream.TimeoutSeconds = 10
+	cfg.Upstream.HeartbeatSeconds = 30
+	srv := New(cfg)
+	srv.agentPeekTimeout = 5 * time.Second
+
+	t0 := time.Now()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"查目录"}]}`))
+	req.Header.Set("Authorization", "Bearer tok-test")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+
+	if time.Since(t0) > 4*time.Second {
+		t.Fatalf("took too long (%s), peek was not cancelled by agentPoll", time.Since(t0))
+	}
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `"tool_calls"`) || !strings.Contains(body, `"name":"Bash"`) || !strings.Contains(body, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("expected IDE Bash tool_calls, got: %s", body)
+	}
+}

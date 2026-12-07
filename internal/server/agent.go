@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -105,13 +106,23 @@ func agentPut(key string, s *agentSession) {
 	}
 }
 
+// upstreamOrigin 返回上游接口域名根地址（默认 https://www.doubao.com，测试可随 ChatURL 指向本地 mock）。
+func (s *Server) upstreamOrigin() string {
+	if raw := strings.TrimSpace(s.cfg.Upstream.ChatURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+			return u.Scheme + "://" + u.Host
+		}
+	}
+	return "https://www.doubao.com"
+}
+
 // agentPost 向 tool_local 系列接口发请求（Cookie 鉴权，无签名）。
 func (s *Server) agentPost(ctx context.Context, acct config.Account, path string, payload any) ([]byte, error) {
 	buf, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	u := "https://www.doubao.com" + path +
+	u := s.upstreamOrigin() + path +
 		"?version_code=20800&language=zh&device_platform=web&os=windows&doubao_device_platform=desktop&aid=582478"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(buf))
 	if err != nil {
@@ -466,8 +477,29 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	}
 	defer resp.Body.Close()
 
-	streamBody, quotaMsg := peekStreamForQuota(resp.Body)
+	// 先启动工具队列轮询，再做带时限与可取消上下文的首包额度窥探：
+	// 若上游首步即下发内部工具或 IDE 工具并等待回填，轮询可立刻介入处理/取消预读，不阻塞在写头前。
+	var pending pendingCall
+	var pmu sync.Mutex
+	done := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		if uk == "" || acct.DeviceID == "" {
+			return
+		}
+		if p, ok := s.agentPoll(ctx, acct, sess, done); ok {
+			pmu.Lock()
+			pending = p
+			pmu.Unlock()
+			cancel() // 打断上游流与预读，交给客户端执行工具
+		}
+	}()
+
+	streamBody, quotaMsg := peekStreamForQuotaTimed(ctx, resp.Body, s.getAgentPeekTimeout())
 	if quotaMsg != "" {
+		close(done)
+		<-pollDone
 		cd := parseQuotaCooldown(quotaMsg, time.Now())
 		s.pool.NoteQuotaExhausted(acct.Name, cd, truncate(quotaMsg, 120))
 		s.pool.UnbindSticky(convKey)
@@ -490,24 +522,6 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	id := "chatcmpl-" + shortHash(uk+acct.Name)
 	created := opt.started.Unix()
 	model := opt.displayModel
-
-	// 轮询工具队列
-	var pending pendingCall
-	var pmu sync.Mutex
-	done := make(chan struct{})
-	pollDone := make(chan struct{})
-	go func() {
-		defer close(pollDone)
-		if uk == "" || acct.DeviceID == "" {
-			return
-		}
-		if p, ok := s.agentPoll(ctx, acct, sess, done); ok {
-			pmu.Lock()
-			pending = p
-			pmu.Unlock()
-			cancel() // 打断上游流，交给客户端执行工具
-		}
-	}()
 
 	sk := &sink{ch: make(chan ev, 64)}
 	go func() {

@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"regexp"
@@ -102,12 +103,57 @@ func parseQuotaCooldown(msg string, now time.Time) time.Duration {
 	return d
 }
 
+type readLineRes struct {
+	line string
+	err  error
+}
+
+type lineChanReader struct {
+	ch  <-chan readLineRes
+	rem []byte
+	err error
+}
+
+func (r *lineChanReader) Read(p []byte) (int, error) {
+	if len(r.rem) > 0 {
+		n := copy(p, r.rem)
+		r.rem = r.rem[n:]
+		return n, nil
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	res, ok := <-r.ch
+	if !ok {
+		return 0, io.EOF
+	}
+	if len(res.line) > 0 {
+		r.rem = []byte(res.line)
+		r.err = res.err
+		n := copy(p, r.rem)
+		r.rem = r.rem[n:]
+		return n, nil
+	}
+	if res.err != nil {
+		r.err = res.err
+		return 0, res.err
+	}
+	return 0, nil
+}
+
 // peekStreamForQuota 在向客户端写 HTTP 200 响应头之前窥探上游 SSE 流开头：
 // - 正常思考/正文在首个有效块立刻放行，无感知零延迟，原样重放已缓冲字节；
 // - 忽略 FULL_MSG_NOTIFY（上游回显完整用户输入，长上下文时常超过 64KB 且 Pump 本身不消费它），
 //   避免长对话时提前耗尽窥探字节上限而漏判紧随其后的额度耗尽提示；
 // - 命中豆包「额度已用完」话术则返回 quotaMsg，让 dispatchChat 无感换号重试。
 func peekStreamForQuota(body io.Reader) (io.Reader, string) {
+	return peekStreamForQuotaTimed(context.Background(), body, 0)
+}
+
+// peekStreamForQuotaTimed 是支持上下文取消与最大等待时限的流首包窥探版本：
+// 当 maxWait > 0 时，若在时限内上游仅发 ACK/心跳而无正文（例如 Agent Bridge 等待工具回填），
+// 会立即释放已缓冲内容并把后续行通过 lineChanReader 无损交给下游 Pump，避免阻塞工具轮询与心跳。
+func peekStreamForQuotaTimed(ctx context.Context, body io.Reader, maxWait time.Duration) (io.Reader, string) {
 	const maxPeekBytes = 512 << 10
 	br := bufio.NewReaderSize(body, 16<<10)
 	var rawBuf bytes.Buffer
@@ -211,8 +257,7 @@ func peekStreamForQuota(body io.Reader) (io.Reader, string) {
 		}
 	}
 
-	for !earlyExit && rawBuf.Len() < maxPeekBytes {
-		line, err := br.ReadString('\n')
+	processLine := func(line string, err error) bool {
 		if len(line) > 0 {
 			evBuf.WriteString(line)
 			trimmed := strings.TrimRight(line, "\r\n")
@@ -226,7 +271,63 @@ func peekStreamForQuota(body io.Reader) (io.Reader, string) {
 		}
 		if err != nil {
 			flushEv()
-			break
+			return false
+		}
+		return true
+	}
+
+	if maxWait <= 0 {
+		for !earlyExit && rawBuf.Len() < maxPeekBytes {
+			line, err := br.ReadString('\n')
+			if !processLine(line, err) {
+				break
+			}
+		}
+		if evBuf.Len() > 0 && curEv != "FULL_MSG_NOTIFY" {
+			rawBuf.Write(evBuf.Bytes())
+			evBuf.Reset()
+		}
+		if quotaMsg != "" {
+			return nil, quotaMsg
+		}
+		return io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br), ""
+	}
+
+	lineCh := make(chan readLineRes, 1)
+	stopRead := make(chan struct{})
+	go func() {
+		defer close(lineCh)
+		for {
+			line, err := br.ReadString('\n')
+			select {
+			case lineCh <- readLineRes{line: line, err: err}:
+			case <-stopRead:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+
+peekLoop:
+	for !earlyExit && rawBuf.Len() < maxPeekBytes {
+		select {
+		case res, ok := <-lineCh:
+			if !ok {
+				flushEv()
+				break peekLoop
+			}
+			if !processLine(res.line, res.err) {
+				break peekLoop
+			}
+		case <-ctx.Done():
+			break peekLoop
+		case <-timer.C:
+			break peekLoop
 		}
 	}
 	if evBuf.Len() > 0 && curEv != "FULL_MSG_NOTIFY" {
@@ -235,9 +336,10 @@ func peekStreamForQuota(body io.Reader) (io.Reader, string) {
 	}
 
 	if quotaMsg != "" {
+		close(stopRead)
 		return nil, quotaMsg
 	}
-	return io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br), ""
+	return io.MultiReader(bytes.NewReader(rawBuf.Bytes()), &lineChanReader{ch: lineCh}), ""
 }
 
 // checkPostStreamQuota 兜底检查：若流结束后正文仍是额度耗尽提示，仍补记账号冷却并解绑粘性会话。

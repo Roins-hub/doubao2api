@@ -14,14 +14,19 @@ import (
 )
 
 type testAccountSink struct {
-	text  strings.Builder
-	brief string
+	text      strings.Builder
+	hasReason bool
+	brief     string
 }
 
-func (t *testAccountSink) OnText(delta string)                  { t.text.WriteString(delta) }
-func (t *testAccountSink) OnReasoning(string)                   {}
-func (t *testAccountSink) OnConversation(conv, section string)  {}
-func (t *testAccountSink) OnFinish(endType int, brief string)   { t.brief = brief }
+func (t *testAccountSink) OnText(delta string) { t.text.WriteString(delta) }
+func (t *testAccountSink) OnReasoning(delta string) {
+	if strings.TrimSpace(delta) != "" {
+		t.hasReason = true
+	}
+}
+func (t *testAccountSink) OnConversation(conv, section string) {}
+func (t *testAccountSink) OnFinish(endType int, brief string)  { t.brief = brief }
 
 // adminTestAccount 单账号定点连通性测试（不走号池轮换，严格使用指定账号的 Cookie / device_id / proxy）。
 func (s *Server) adminTestAccount(w http.ResponseWriter, r *http.Request) {
@@ -154,15 +159,25 @@ func (s *Server) adminTestAccount(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	quotaOut := isQuotaExhaustedText(reply)
+	quotaStatus := quotaNotExhausted
+	if !sink.hasReason && isQuotaExhaustedText(reply) {
+		quotaStatus = s.confirmQuotaExhausted(ctx, acct, reply)
+	}
+	quotaOut := quotaStatus == quotaConfirmed || quotaStatus == quotaUnverified
 	bad := quotaOut || strings.Contains(reply, "出了点问题") || strings.Contains(reply, "稍后重试") || strings.Contains(reply, "系统繁忙")
 	errMsg := ""
-	if quotaOut {
+	switch quotaStatus {
+	case quotaConfirmed:
 		cd := parseQuotaCooldown(reply, time.Now())
 		s.pool.NoteQuotaExhausted(name, cd, truncate(reply, 120))
 		errMsg = "账号额度已用完（已自动冷却）: " + truncate(reply, 120)
-	} else if bad {
-		errMsg = "上游返回错误话术: " + truncate(reply, 120)
+	case quotaUnverified:
+		s.pool.NoteOverloadWithReason(name, truncate(reply, 120))
+		errMsg = "疑似账号额度已用完（未通过额度接口核实，已短暂冷却）: " + truncate(reply, 120)
+	default:
+		if bad {
+			errMsg = "上游返回错误话术: " + truncate(reply, 120)
+		}
 	}
 	latMs := int(time.Since(started) / time.Millisecond)
 	stCode := http.StatusOK

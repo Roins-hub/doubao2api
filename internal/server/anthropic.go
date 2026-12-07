@@ -247,11 +247,11 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		started:      started,
 		snap:         snap,
 	}
-	opt.emit = func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool) {
+	opt.emit = func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account, curOpt chatDispatchOpts) (int, bool) {
 		if areq.Stream {
-			return s.anthropicStreamOut(w, r, body, convKey, acct.Name, opt)
+			return s.anthropicStreamOut(w, r, body, convKey, acct.Name, curOpt)
 		}
-		return s.anthropicWholeOut(w, r, body, convKey, acct.Name, opt)
+		return s.anthropicWholeOut(w, r, body, convKey, acct.Name, curOpt)
 	}
 	s.dispatchChat(w, r, &creq, raw, opt)
 }
@@ -532,7 +532,10 @@ finish:
 	if chars == 0 && len(toolCalls) == 0 && !hitMaxTokens {
 		s.deleteConv(convKey)
 	}
-	postQuota := s.checkPostStreamQuota(acct, convKey, emittedText.String())
+	postQuota := false
+	if !opt.skipPostQuota {
+		postQuota = s.checkPostStreamQuota(r.Context(), acct, convKey, emittedText.String(), emittedReason.String())
+	}
 	logf("ok acct=%s model=%s proto=anthropic stream=true stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
@@ -668,7 +671,10 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		},
 	})
 	chars := utf8.RuneCountInString(text)
-	postQuota := s.checkPostStreamQuota(acct, convKey, rawText)
+	postQuota := false
+	if !opt.skipPostQuota {
+		postQuota = s.checkPostStreamQuota(r.Context(), acct, convKey, rawText, rawReason)
+	}
 	logf("ok acct=%s model=%s proto=anthropic stream=false stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)

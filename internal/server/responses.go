@@ -223,11 +223,11 @@ func (s *Server) openaiResponses(w http.ResponseWriter, r *http.Request) {
 		started:      started,
 		snap:         snap,
 	}
-	opt.emit = func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool) {
+	opt.emit = func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account, curOpt chatDispatchOpts) (int, bool) {
 		if rreq.Stream {
-			return s.responsesStreamOut(w, r, body, convKey, acct.Name, opt)
+			return s.responsesStreamOut(w, r, body, convKey, acct.Name, curOpt)
 		}
-		return s.responsesWholeOut(w, r, body, convKey, acct.Name, opt)
+		return s.responsesWholeOut(w, r, body, convKey, acct.Name, curOpt)
 	}
 	s.dispatchChat(w, r, &creq, raw, opt)
 }
@@ -799,7 +799,10 @@ loop:
 	if chars == 0 && len(toolCalls) == 0 && reasonStr == "" && !hitMaxTokens {
 		s.deleteConv(convKey)
 	}
-	postQuota := s.checkPostStreamQuota(acct, convKey, fullText)
+	postQuota := false
+	if !opt.skipPostQuota {
+		postQuota = s.checkPostStreamQuota(r.Context(), acct, convKey, fullText, reasonStr)
+	}
 	logf("ok acct=%s model=%s proto=responses stream=true status=%s latency=%s chars=%d", acct, opt.displayModel, finalStatus, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
@@ -911,7 +914,10 @@ func (s *Server) responsesWholeOut(w http.ResponseWriter, r *http.Request, body 
 	writeJSON(w, http.StatusOK, buildResponseObject(respID, opt.displayModel, respStatus, time.Now().Unix(), reasonID, reasoning, reasonStatus, msgID, text, opt.promptTokens, outTok, reasonTok, toolCalls...))
 
 	chars := utf8.RuneCountInString(text)
-	postQuota := s.checkPostStreamQuota(acct, convKey, rawText)
+	postQuota := false
+	if !opt.skipPostQuota {
+		postQuota = s.checkPostStreamQuota(r.Context(), acct, convKey, rawText, rawReason)
+	}
 	logf("ok acct=%s model=%s proto=responses stream=false status=%s latency=%s chars=%d", acct, opt.displayModel, respStatus, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)

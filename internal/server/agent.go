@@ -567,14 +567,8 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	if closer, ok := streamBody.(io.Closer); ok {
 		defer closer.Close()
 	}
-	if quotaMsg != "" {
+	if quotaMsg != "" && s.applyQuotaDecision(ctx, acct, convKey, quotaMsg) {
 		stopPoll(true)
-		agentDelete(convKey)
-		cd := parseQuotaCooldown(quotaMsg, time.Now())
-		s.pool.NoteQuotaExhausted(acct.Name, cd, truncate(quotaMsg, 120))
-		s.pool.UnbindSticky(convKey)
-		s.deleteConv(convKey)
-		logf("quota_exhausted acct=%s cooldown=%s msg=%s", acct.Name, cd.Round(time.Minute), truncate(quotaMsg, 100))
 		return http.StatusTooManyRequests, true, fmt.Sprintf("账号 %s 额度已用完（%s）", acct.Name, truncate(quotaMsg, 80))
 	}
 	if r.Context().Err() != nil {
@@ -602,9 +596,11 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	defer close(stopSink)
 
 	sk := &sink{ch: make(chan ev, 64), done: stopSink}
+	var pumpErr error
 	go func() {
 		defer close(sk.ch)
 		if err := doubao.Pump(streamBody, sk); err != nil && err != io.EOF {
+			pumpErr = err
 			if ctx.Err() == nil {
 				logf("agent_pump_err conv=%s err=%v", convKey, err)
 			}
@@ -617,10 +613,28 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 
 	wrote := false
 	sawRawText := false
+	sawFinish := false
 	thinkOpened := false
+	maxRunes := maxRunesForTokens(opt.maxTokens)
+	usedRunes := 0
+	hitMaxTokens := false
 	convID := ""
 	sectionID := ""
 	var emittedText, emittedReason strings.Builder
+
+	applyBudget := func(chunk string) (string, bool) {
+		if maxRunes <= 0 {
+			usedRunes += utf8.RuneCountInString(chunk)
+			return chunk, false
+		}
+		rem := maxRunes - usedRunes
+		if rem <= 0 {
+			return "", true
+		}
+		part, used, cut := takeRunes(chunk, rem)
+		usedRunes += used
+		return part, cut
+	}
 
 	closeThink := func() {
 		if thinkOpened {
@@ -630,7 +644,7 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	}
 	writeOpenAIChunk(w, fl, id, created, model, map[string]any{"role": "assistant", "content": ""}, nil, nil)
 
-	for {
+	for !hitMaxTokens {
 		select {
 		case <-r.Context().Done():
 			stopPoll(true)
@@ -653,20 +667,32 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 				if e.text != "" {
 					sawRawText = true
 				}
-				closeThink()
-				wrote = true
-				emittedText.WriteString(e.text)
-				writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.text}, nil, nil)
+				part, cut := applyBudget(e.text)
+				if part != "" {
+					closeThink()
+					wrote = true
+					emittedText.WriteString(part)
+					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": part}, nil, nil)
+				}
+				if cut {
+					hitMaxTokens = true
+				}
 			case evReason:
-				emittedReason.WriteString(e.text)
-				if opt.thinkTag {
-					if !thinkOpened {
-						thinkOpened = true
-						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "<think>\n"}, nil, nil)
+				part, cut := applyBudget(e.text)
+				if part != "" {
+					emittedReason.WriteString(part)
+					if opt.thinkTag {
+						if !thinkOpened {
+							thinkOpened = true
+							writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "<think>\n"}, nil, nil)
+						}
+						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": part}, nil, nil)
+					} else {
+						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"reasoning_content": part}, nil, nil)
 					}
-					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.text}, nil, nil)
-				} else {
-					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"reasoning_content": e.text}, nil, nil)
+				}
+				if cut {
+					hitMaxTokens = true
 				}
 			case evConv:
 				if e.conv != "" {
@@ -677,11 +703,18 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 					sess.mu.Unlock()
 				}
 			case evFinish:
+				sawFinish = true
 				if e.brief != "" && !wrote && !sawRawText {
-					closeThink()
-					wrote = true
-					emittedText.WriteString(e.brief)
-					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.brief}, nil, nil)
+					part, cut := applyBudget(e.brief)
+					if part != "" {
+						closeThink()
+						wrote = true
+						emittedText.WriteString(part)
+						writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": part}, nil, nil)
+					}
+					if cut {
+						hitMaxTokens = true
+					}
 				}
 			}
 		}
@@ -693,21 +726,55 @@ finish:
 		logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(opt.started).Round(time.Millisecond))
 		return 0, false, ""
 	}
-	stopPoll(false)
+	stopPoll(hitMaxTokens)
 	closeThink()
-
-	if convID != "" {
-		s.setConv(convKey, convID, sectionID, acct.Name)
-	}
-	fullText := emittedText.String()
-	postQuota := s.checkPostStreamQuota(acct.Name, convKey, fullText)
 
 	pmu.Lock()
 	pc := pending
 	pmu.Unlock()
 
+	// 上游流异常中断或未收到 SSE_REPLY_END 即关闭（且并非主动截断 max_tokens 或因捕获 IDE 工具调用主动中断）：
+	// 在流内发送 OpenAI error 帧并终止，不伪造 finish_reason="stop" 或 data: [DONE]。
+	if !hitMaxTokens && pc.ToolCallID == "" && (pumpErr != nil || !sawFinish) {
+		errMsg := "上游流未收到结束事件即关闭 (unexpected EOF)"
+		if pumpErr != nil {
+			errMsg = "上游流式传输中断: " + pumpErr.Error()
+		} else {
+			logf("pump_eof_without_finish acct=%s proto=openai_agent stream=true", acct.Name)
+		}
+		errChunk, _ := json.Marshal(map[string]any{
+			"error": map[string]any{"message": errMsg, "type": "api_error", "code": "upstream_stream_error"},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", errChunk)
+		if fl != nil {
+			fl.Flush()
+		}
+		chars := utf8.RuneCountInString(emittedText.String())
+		latMs := int(time.Since(opt.started) / time.Millisecond)
+		s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusBadGateway, latMs)
+		s.recordRequestLog(RequestLog{Model: model, Account: accountLogFor(r.Context(), acct.Name), Status: http.StatusBadGateway, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path, Error: errMsg})
+		return http.StatusBadGateway, false, errMsg
+	}
+
+	if convID != "" {
+		s.setConv(convKey, convID, sectionID, acct.Name)
+	}
+	fullText := emittedText.String()
+	reasonStr := emittedReason.String()
 	chars := utf8.RuneCountInString(fullText)
-	if pc.ToolCallID != "" {
+
+	pcArgs := ""
+	if pc.ToolCallID != "" && !hitMaxTokens {
+		pcArgs = pc.Arguments()
+		if maxRunes > 0 {
+			cost := utf8.RuneCountInString(pc.Name) + utf8.RuneCountInString(pcArgs)
+			if usedRunes+cost > maxRunes {
+				hitMaxTokens = true
+			}
+		}
+	}
+
+	if pc.ToolCallID != "" && !hitMaxTokens {
 		sess.mu.Lock()
 		sess.Pending = append(sess.Pending, pc)
 		sess.mu.Unlock()
@@ -715,13 +782,13 @@ finish:
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{
 			"tool_calls": []any{map[string]any{
 				"index": 0, "id": pc.ToolCallID, "type": "function",
-				"function": map[string]any{"name": pc.Name, "arguments": pc.Arguments()},
+				"function": map[string]any{"name": pc.Name, "arguments": pcArgs},
 			}},
 		}, nil, nil)
 		fin := "tool_calls"
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
 		if opt.includeUsage {
-			compTok := estimateTokens(fullText + emittedReason.String() + pc.Name + pc.Arguments())
+			compTok := estimateTokens(fullText + reasonStr + pc.Name + pcArgs)
 			writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
 				"prompt_tokens":     opt.promptTokens,
 				"completion_tokens": compTok,
@@ -739,13 +806,26 @@ finish:
 		return http.StatusOK, false, ""
 	}
 
-	if !wrote && fullText == "" {
+	if !wrote && fullText == "" && reasonStr == "" && !hitMaxTokens {
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "(空响应)"}, nil, nil)
 	}
 	fin := "stop"
+	if hitMaxTokens {
+		fin = "length"
+	}
 	writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
 	if opt.includeUsage {
-		compTok := estimateTokens(fullText + emittedReason.String())
+		compTok := estimateTokens(fullText + reasonStr)
+		if hitMaxTokens && opt.maxTokens > 0 {
+			if pc.ToolCallID != "" {
+				if att := estimateTokens(fullText + reasonStr + pc.Name + pcArgs); att > compTok {
+					compTok = att
+				}
+			}
+			if compTok > opt.maxTokens {
+				compTok = opt.maxTokens
+			}
+		}
 		writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
 			"prompt_tokens":     opt.promptTokens,
 			"completion_tokens": compTok,
@@ -756,7 +836,14 @@ finish:
 	if fl != nil {
 		fl.Flush()
 	}
-	logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct.Name, model, time.Since(opt.started).Round(time.Millisecond), chars)
+	if chars == 0 && reasonStr == "" && !hitMaxTokens {
+		s.deleteConv(convKey)
+	}
+	postQuota := false
+	if !opt.skipPostQuota && (quotaMsg == "" || strings.TrimSpace(fullText) != quotaMsg) {
+		postQuota = s.checkPostStreamQuota(r.Context(), acct.Name, convKey, fullText, reasonStr)
+	}
+	logf("ok acct=%s model=%s stream=true finish=%s latency=%s chars=%d", acct.Name, model, fin, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), model, chars, http.StatusOK, latMs)
 	s.recordRequestLog(RequestLog{Model: model, Account: accountLogFor(r.Context(), acct.Name), Status: http.StatusOK, LatencyMs: latMs, Chars: chars, Conv: formatConvLabel(convKey, r.URL.Path), Endpoint: r.URL.Path})

@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -32,6 +34,73 @@ type quotaResult struct {
 	Error     string       `json:"error,omitempty"`
 }
 
+// queryAccountQuota 调用豆包可信额度接口查询账号真实剩余额度（供面板与额度耗尽二次核验共用）。
+func (s *Server) queryAccountQuota(ctx context.Context, acct config.Account) (quotaResult, error) {
+	out := quotaResult{Account: acct.Name}
+	if acct.Cookie == "" {
+		out.Error = "没有可用账号"
+		return out, fmt.Errorf("empty cookie")
+	}
+	dev := acct.DeviceID
+	if dev == "" {
+		dev = shortHash(acct.Cookie)
+	}
+	u, err := url.Parse(s.upstreamOrigin() + "/alice/commerce/sale/subscription/quota/summary/")
+	if err != nil {
+		out.Error = err.Error()
+		return out, err
+	}
+	q := u.Query()
+	for k, v := range s.cfg.Upstream.Query {
+		q.Set(k, v)
+	}
+	q.Set("device_id", dev)
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader([]byte("{}")))
+	if err != nil {
+		out.Error = err.Error()
+		return out, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Referer", "https://www.doubao.com/")
+	req.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
+	req.Header.Set("Cookie", acct.Cookie)
+	if csrf := extractCookieValue(acct.Cookie, "passport_csrf_token"); csrf != "" {
+		req.Header.Set("X-Tt-Passport-Csrf-Token", csrf)
+	}
+
+	resp, err := s.httpClientFor(acct).Do(req)
+	if err != nil {
+		out.Error = err.Error()
+		return out, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		out.Error = "上游 " + resp.Status + ": " + truncate(string(raw), 120)
+		return out, fmt.Errorf("quota http %d", resp.StatusCode)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		out.Error = "解析失败: " + err.Error()
+		return out, err
+	}
+	if data, ok := payload["data"].(map[string]any); ok {
+		collectQuota(data, &out)
+	}
+	out.Remaining = out.Total - out.Used
+	if out.Remaining < 0 {
+		out.Remaining = 0
+	}
+	if out.Total > 0 {
+		out.Percent = float64(int(out.Used/out.Total*1000)) / 10
+	}
+	return out, nil
+}
+
 // adminQuota 查询账号额度：POST 豆包 commerce 的 quota/summary。
 func (s *Server) adminQuota(w http.ResponseWriter, r *http.Request) {
 	wantName := r.URL.Query().Get("name")
@@ -55,69 +124,12 @@ func (s *Server) adminQuota(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
-	name, cookie, dev := acctQ.Name, acctQ.Cookie, acctQ.DeviceID
 
-	if cookie == "" {
+	if acctQ.Cookie == "" {
 		writeJSON(w, http.StatusOK, quotaResult{Error: "没有可用账号"})
 		return
 	}
-	if dev == "" {
-		dev = shortHash(cookie)
-	}
-
-	u, err := url.Parse("https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/")
-	if err != nil {
-		writeJSON(w, http.StatusOK, quotaResult{Account: name, Error: err.Error()})
-		return
-	}
-	q := u.Query()
-	for k, v := range s.cfg.Upstream.Query {
-		q.Set(k, v)
-	}
-	q.Set("device_id", dev)
-	u.RawQuery = q.Encode()
-
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, u.String(), bytes.NewReader([]byte("{}")))
-	if err != nil {
-		writeJSON(w, http.StatusOK, quotaResult{Account: name, Error: err.Error()})
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Referer", "https://www.doubao.com/")
-	req.Header.Set("User-Agent", s.cfg.Upstream.UserAgent)
-	req.Header.Set("Cookie", cookie)
-
-	resp, err := s.httpClientFor(acctQ).Do(req)
-	if err != nil {
-		writeJSON(w, http.StatusOK, quotaResult{Account: name, Error: err.Error()})
-		return
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		writeJSON(w, http.StatusOK, quotaResult{Account: name,
-			Error: "上游 " + resp.Status + ": " + truncate(string(raw), 120)})
-		return
-	}
-
-	out := quotaResult{Account: name}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		out.Error = "解析失败: " + err.Error()
-		writeJSON(w, http.StatusOK, out)
-		return
-	}
-	if data, ok := payload["data"].(map[string]any); ok {
-		collectQuota(data, &out)
-	}
-	out.Remaining = out.Total - out.Used
-	if out.Remaining < 0 {
-		out.Remaining = 0
-	}
-	if out.Total > 0 {
-		out.Percent = float64(int(out.Used/out.Total*1000)) / 10
-	}
+	out, _ := s.queryAccountQuota(r.Context(), acctQ)
 	writeJSON(w, http.StatusOK, out)
 }
 

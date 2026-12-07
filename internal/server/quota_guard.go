@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"doubao2api/internal/config"
 )
 
 var quotaKeywords = []string{
@@ -32,19 +34,104 @@ var quotaHintTokens = []string{
 
 var reQuotaRecover = regexp.MustCompile(`预计\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2}):(\d{2})`)
 
-// isQuotaExhaustedText 判断上游 200 正文是否为豆包「免费额度耗尽」提示。
+// reStrictDoubaoQuotaBanner 匹配豆包官方静态额度耗尽横幅格式，避免把普通翻译/摘要/故障解释短文误判为额度耗尽。
+var reStrictDoubaoQuotaBanner = regexp.MustCompile(`^(?:您的|当前|近\s*\d+\s*天|今日|本周|本月)?(?:免费额度已用完|免费次数已用完|今日额度已用完|额度已用完)(?:$|[，,。！!；;\s])`)
+
+// isQuotaExhaustedText 判断上游 200 正文是否疑似豆包「免费额度耗尽」官方系统横幅。
+// 仅作为触发可信额度接口核验的候选信号：严格排除翻译/摘要/报错解释等普通短回答，
+// 且最终是否写入持久化长冷却由 confirmQuotaExhausted 通过可信上游额度接口决定。
 func isQuotaExhaustedText(s string) bool {
 	s = strings.TrimSpace(s)
 	if s == "" || utf8.RuneCountInString(s) > 160 {
 		return false
 	}
+	// 包含多行结构或常见元描述/翻译/报错说明前缀的短文属于正常模型回答，直接放行
+	if strings.ContainsAny(s, "\n\r") {
+		return false
+	}
 	low := strings.ToLower(s)
-	for _, kw := range quotaKeywords {
-		if strings.Contains(low, kw) {
-			return true
+	for _, meta := range []string{
+		"翻译", "译文", "摘要", "总结", "说明", "解释", "意思是", "是指", "表示",
+		"错误", "报错", "故障", "例如", "比如", "文案", "示例", "提示词",
+		"translation", "summary", "error", "example", "means", "status",
+	} {
+		if strings.Contains(low, meta) {
+			return false
 		}
 	}
-	return false
+	if strings.Contains(s, "开通订阅畅享更多额度") {
+		return true
+	}
+	return reStrictDoubaoQuotaBanner.MatchString(s)
+}
+
+type quotaConfirmStatus uint8
+
+const (
+	quotaNotExhausted quotaConfirmStatus = iota // 可信接口确认仍有余量，或正文不构成官方额度横幅
+	quotaConfirmed                              // 可信额度接口确认已耗尽（Total > 0 && Remaining <= 0）
+	quotaUnverified                             // 正文匹配官方横幅但额度接口不可达/无结构化余量，仅做短暂非持久化切号，绝不写长冷却
+)
+
+// confirmQuotaExhausted 在写入任何冷却之前，优先调用豆包可信额度接口确认账号是否真实耗尽：
+// - 若接口确认仍有余量（Remaining > 0），判定为普通回答，绝不冷却/切号；
+// - 若接口确认已耗尽（Total > 0 && Remaining <= 0），返回 quotaConfirmed，允许写入持久化长冷却；
+// - 若接口不可达或未返回结构化窗口数据，返回 quotaUnverified（仅当命中官方恢复日期/订阅横幅时做短暂非持久化切号，避免写入 6h/7d 持久化冷却）。
+func (s *Server) confirmQuotaExhausted(ctx context.Context, acct config.Account, quotaMsg string) quotaConfirmStatus {
+	if !isQuotaExhaustedText(quotaMsg) {
+		return quotaNotExhausted
+	}
+	if acct.Name == "" || acct.Cookie == "" {
+		return quotaNotExhausted
+	}
+	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	q, err := s.queryAccountQuota(qctx, acct)
+	if err == nil && q.Total > 0 {
+		exhausted := q.Remaining <= 0
+		if !exhausted {
+			for _, g := range q.Groups {
+				if g.Total > 0 && g.Used >= g.Total {
+					exhausted = true
+					break
+				}
+			}
+		}
+		if exhausted {
+			return quotaConfirmed
+		}
+		logf("quota_text_false_positive acct=%s remaining=%.2f total=%.2f text=%s", acct.Name, q.Remaining, q.Total, truncate(quotaMsg, 80))
+		return quotaNotExhausted
+	}
+	// 上游额度接口不可达或无结构化配额数据时：仅当命中强特征官方横幅（含恢复时间或开通订阅引导）才临时切号，且绝不写持久化长冷却
+	if strings.Contains(quotaMsg, "开通订阅畅享更多额度") || reQuotaRecover.MatchString(quotaMsg) {
+		return quotaUnverified
+	}
+	return quotaNotExhausted
+}
+
+// applyQuotaDecision 根据可信核验结果决定是否冷却与切号；返回 true 表示需要切号重试（且不应把该响应回传客户端）。
+func (s *Server) applyQuotaDecision(ctx context.Context, acct config.Account, convKey, quotaMsg string) bool {
+	switch s.confirmQuotaExhausted(ctx, acct, quotaMsg) {
+	case quotaConfirmed:
+		cd := parseQuotaCooldown(quotaMsg, time.Now())
+		s.pool.NoteQuotaExhausted(acct.Name, cd, truncate(quotaMsg, 120))
+		s.pool.UnbindSticky(convKey)
+		s.deleteConv(convKey)
+		agentDelete(convKey)
+		logf("quota_exhausted_confirmed acct=%s cooldown=%s msg=%s", acct.Name, cd.Round(time.Minute), truncate(quotaMsg, 100))
+		return true
+	case quotaUnverified:
+		// 仅文本命中且未能通过额度接口核实：只记短暂内存冷却（不落盘 pool_state.json、不写 6h/7d 长冷却），并允许本次无感换号
+		s.pool.NoteOverloadWithReason(acct.Name, truncate(quotaMsg, 120))
+		s.pool.UnbindSticky(convKey)
+		s.deleteConv(convKey)
+		agentDelete(convKey)
+		logf("quota_exhausted_unverified acct=%s action=short_cooldown msg=%s", acct.Name, truncate(quotaMsg, 100))
+		return true
+	default:
+		return false
+	}
 }
 
 // couldBeQuotaPrefix 判断首包短文本是否有可能是额度耗尽提示的前缀。
@@ -244,8 +331,9 @@ func peekStreamForQuotaTimed(ctx context.Context, body io.Reader, maxWait time.D
 					for _, b := range op.PatchValue.ContentBlock {
 						switch b.BlockType {
 						case 10040:
-							// 一旦开始思考，说明不是额度耗尽静态提示，立刻放行
+							// 一旦开始思考，说明不是额度耗尽静态提示，立刻放行并清除候选标记
 							if b.Content.ThinkingBlock != nil && (b.Content.ThinkingBlock.StreamingTitle != "" || b.Content.ThinkingBlock.FinishTitle != "") {
+								quotaMsg = ""
 								earlyExit = true
 							}
 						case 10000:
@@ -267,6 +355,8 @@ func peekStreamForQuotaTimed(ctx context.Context, body io.Reader, maxWait time.D
 			}
 			if isQuotaExhaustedText(textAcc.String()) {
 				quotaMsg = strings.TrimSpace(textAcc.String())
+			} else {
+				quotaMsg = ""
 			}
 			earlyExit = true
 		}
@@ -276,14 +366,16 @@ func peekStreamForQuotaTimed(ctx context.Context, body io.Reader, maxWait time.D
 			rc := utf8.RuneCountInString(cur)
 			if isQuotaExhaustedText(cur) {
 				// 命中额度耗尽关键词时继续预读至 SSE_REPLY_END / EOF（以完整捕获「预计X月X日恢复」日期），
-				// 若正文后续超过 160 字则证明是普通长回答，立即清除 quotaMsg 并正常放行。
+				// 若正文后续变成多行/解释文本或超过 160 字，则立即清除 quotaMsg 并正常放行。
 				quotaMsg = strings.TrimSpace(cur)
 				return
 			}
-			if quotaMsg != "" && rc > 160 {
+			if quotaMsg != "" {
 				quotaMsg = ""
-				earlyExit = true
-				return
+				if rc > 160 || strings.ContainsAny(cur, "\n\r") {
+					earlyExit = true
+					return
+				}
 			}
 			if rc >= 80 || (rc >= 6 && !couldBeQuotaPrefix(cur)) {
 				earlyExit = true
@@ -321,10 +413,7 @@ func peekStreamForQuotaTimed(ctx context.Context, body io.Reader, maxWait time.D
 			rawBuf.Write(evBuf.Bytes())
 			evBuf.Reset()
 		}
-		if quotaMsg != "" {
-			return nil, quotaMsg
-		}
-		return io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br), ""
+		return io.MultiReader(bytes.NewReader(rawBuf.Bytes()), br), quotaMsg
 	}
 
 	lineCh := make(chan readLineRes, 1)
@@ -371,28 +460,23 @@ peekLoop:
 		evBuf.Reset()
 	}
 
-	if quotaMsg != "" {
-		close(stopRead)
-		return nil, quotaMsg
-	}
 	lcr := &lineChanReader{ch: lineCh, stopRead: stopRead}
 	return &peekedStreamReader{
 		r:      io.MultiReader(bytes.NewReader(rawBuf.Bytes()), lcr),
 		closer: lcr,
-	}, ""
+	}, quotaMsg
 }
 
-// checkPostStreamQuota 兜底检查：若流结束后正文仍是额度耗尽提示，仍补记账号冷却、清理 Agent 会话并解绑粘性会话。
-// 返回 true 表示命中了额度耗尽提示，调用方不应再对该账号调用 NoteSuccess / BindSticky。
-func (s *Server) checkPostStreamQuota(acct, convKey, fullText string) bool {
-	if acct == "" || !isQuotaExhaustedText(fullText) {
+// checkPostStreamQuota 兜底检查：若流结束后无思考过程且正文命中官方额度横幅，则优先调用可信额度接口确认：
+// - 仅当可信额度接口确认耗尽时才写入持久化长冷却；
+// - 若接口确认仍有余量则绝不冷却；若接口不可达则仅记短暂非持久化冷却，避免误杀健康账号。
+func (s *Server) checkPostStreamQuota(ctx context.Context, acctName, convKey, fullText, reasoning string) bool {
+	if acctName == "" || strings.TrimSpace(reasoning) != "" || !isQuotaExhaustedText(fullText) {
 		return false
 	}
-	cd := parseQuotaCooldown(fullText, time.Now())
-	s.pool.NoteQuotaExhausted(acct, cd, truncate(strings.TrimSpace(fullText), 120))
-	s.pool.UnbindSticky(convKey)
-	s.deleteConv(convKey)
-	agentDelete(convKey)
-	logf("quota_exhausted_post acct=%s cooldown=%s msg=%s", acct, cd.Round(time.Minute), truncate(strings.TrimSpace(fullText), 100))
-	return true
+	acct, ok := s.account(acctName)
+	if !ok {
+		return false
+	}
+	return s.applyQuotaDecision(ctx, acct, convKey, strings.TrimSpace(fullText))
 }

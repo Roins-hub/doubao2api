@@ -412,6 +412,11 @@ func (p *Pool) NoteQuotaExhausted(name string, cooldown time.Duration, reason st
 
 // NoteOverload 记录 5xx/过载：短冷却（绝不覆盖/缩短正在生效的 coolQuota 或 coolRateLimit）。
 func (p *Pool) NoteOverload(name string) {
+	p.NoteOverloadWithReason(name, "")
+}
+
+// NoteOverloadWithReason 记录临时短冷却与可选原因（仅内存短冷却，不写入持久状态文件，绝不覆盖更长/更严格冷却）。
+func (p *Pool) NoteOverloadWithReason(name, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byName[name]
@@ -428,6 +433,9 @@ func (p *Pool) NoteOverload(name string) {
 		e.coolUntil = until
 	}
 	e.coolKind = coolOverload
+	if reason != "" {
+		e.reason = reason
+	}
 }
 
 // NoteAuthFailure 鉴权失败：直接停用，避免反复用坏 key。

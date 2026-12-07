@@ -318,3 +318,266 @@ func TestAgentBridgeQuotaFailoverCancelsHungPoll(t *testing.T) {
 		t.Fatalf("failover took too long (%s), hung agentPoll was likely not canceled promptly", elapsed)
 	}
 }
+
+func TestDefaultAgentBridgeMaxTokensAndPrematureEOF(t *testing.T) {
+	newDefaultSrv := func(t *testing.T, upstreamURL string) *Server {
+		t.Helper()
+		tmp := t.TempDir()
+		t.Setenv("DOUBAO2API_REQLOGS", filepath.Join(tmp, "request_logs.jsonl"))
+		t.Setenv("DOUBAO2API_KEYS", filepath.Join(tmp, "keys.json"))
+		t.Setenv("DOUBAO2API_USAGE", filepath.Join(tmp, "usage.jsonl"))
+		t.Setenv("DOUBAO2API_ACCOUNTS", filepath.Join(tmp, "accounts.json"))
+		t.Setenv("DOUBAO2API_POOL_STATE", filepath.Join(tmp, "pool_state.json"))
+		cfg := &config.Config{
+			APIKeys:      []string{"tok-test"},
+			DefaultModel: "minimax-m4",
+			Models:       []string{"minimax-m4"},
+			Accounts:     []config.Account{{Name: "acc-1", Cookie: "sessionid=test", DeviceID: "dev-def"}},
+		}
+		cfg.WorkMode.Enabled = true
+		// 显式保持 AgentBridge.Enabled == nil（默认开启），验证默认配置下的 /v1/chat/completions 流式路径
+		cfg.Upstream.ChatURL = upstreamURL + "/chat/completion"
+		cfg.Upstream.TimeoutSeconds = 10
+		cfg.Upstream.HeartbeatSeconds = 30
+		srv := New(cfg)
+		srv.agentPeekTimeout = 200 * time.Millisecond
+		return srv
+	}
+
+	t.Run("enforces_max_tokens_and_max_completion_tokens", func(t *testing.T) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/alice/office/tool_local/msg/ack", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"msgs":[]}}`))
+		})
+		mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			longText := strings.Repeat("这是一段非常长的流式输出内容用于验证截断预算", 20)
+			b, _ := json.Marshal(map[string]string{"text": longText})
+			_, _ = w.Write([]byte("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-mt-1\",\"section_id\":\"s1\"}}\n\n"))
+			_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: " + string(b) + "\n\n"))
+			_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+		})
+		upstream := httptest.NewServer(mux)
+		defer upstream.Close()
+		srv := newDefaultSrv(t, upstream.URL)
+
+		for _, field := range []string{"max_tokens", "max_completion_tokens"} {
+			payload := `{"model":"minimax-m4","stream":true,"` + field + `":10,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"写一段很长的话"}]}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(payload))
+			req.Header.Set("Authorization", "Bearer tok-test")
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s: status=%d body=%s", field, w.Code, w.Body.String())
+			}
+			body := w.Body.String()
+			if !strings.Contains(body, `"finish_reason":"length"`) {
+				t.Fatalf("%s: expected finish_reason=length in default Agent Bridge stream, got:\n%s", field, body)
+			}
+			if strings.Contains(body, `"finish_reason":"stop"`) {
+				t.Fatalf("%s: must not report finish_reason=stop when truncated:\n%s", field, body)
+			}
+			if !strings.Contains(body, "data: [DONE]") {
+				t.Fatalf("%s: expected [DONE] terminator:\n%s", field, body)
+			}
+			// 校验 usage.completion_tokens <= 10 且 > 0
+			var gotCompTok int
+			for _, line := range strings.Split(body, "\n") {
+				if !strings.HasPrefix(line, "data: {") {
+					continue
+				}
+				var frame struct {
+					Usage *struct {
+						CompletionTokens int `json:"completion_tokens"`
+					} `json:"usage"`
+				}
+				if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &frame) == nil && frame.Usage != nil {
+					gotCompTok = frame.Usage.CompletionTokens
+				}
+			}
+			if gotCompTok <= 0 || gotCompTok > 10 {
+				t.Fatalf("%s: expected 0 < completion_tokens <= 10, got %d\nbody=%s", field, gotCompTok, body)
+			}
+		}
+	})
+
+	t.Run("premature_eof_without_reply_end_emits_error_not_stop", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			sse  string
+		}{
+			{
+				name: "partial_text_then_eof",
+				sse:  "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-eof-1\",\"section_id\":\"s1\"}}\n\nevent: CHUNK_DELTA\ndata: {\"text\":\"半截输出\"}\n\n",
+			},
+			{
+				name: "empty_ack_then_eof",
+				sse:  "event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-eof-2\",\"section_id\":\"s1\"}}\n\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mux := http.NewServeMux()
+				mux.HandleFunc("/alice/office/tool_local/msg/ack", func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"data":{"msgs":[]}}`))
+				})
+				mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.sse))
+					// 刻意不发 SSE_REPLY_END 直接关闭连接
+				})
+				upstream := httptest.NewServer(mux)
+				defer upstream.Close()
+				srv := newDefaultSrv(t, upstream.URL)
+
+				req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"你好"}]}`))
+				req.Header.Set("Authorization", "Bearer tok-test")
+				w := httptest.NewRecorder()
+				srv.ServeHTTP(w, req)
+
+				body := w.Body.String()
+				if !strings.Contains(body, `"code":"upstream_stream_error"`) {
+					t.Fatalf("expected upstream_stream_error SSE frame on premature EOF, got:\n%s", body)
+				}
+				if strings.Contains(body, `"finish_reason":"stop"`) {
+					t.Fatalf("must NOT emit finish_reason=stop on premature EOF:\n%s", body)
+				}
+				if strings.Contains(body, "(空响应)") {
+					t.Fatalf("must NOT fabricate (空响应) on premature EOF:\n%s", body)
+				}
+				if strings.Contains(body, "data: [DONE]") {
+					t.Fatalf("must NOT emit data: [DONE] on premature EOF:\n%s", body)
+				}
+			})
+		}
+	})
+
+	t.Run("ide_tool_call_cancel_is_not_mistaken_for_premature_eof", func(t *testing.T) {
+		var ackServed sync.Once
+		mux := http.NewServeMux()
+		mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-tool-eof\",\"section_id\":\"s1\"}}\n\n"))
+			_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: {\"text\":\"先执行命令\"}\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		})
+		mux.HandleFunc("/alice/office/tool_local/msg/ack", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			served := false
+			ackServed.Do(func() { served = true })
+			if !served {
+				_, _ = w.Write([]byte(`{"data":{"msgs":[]}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"msgs": []any{
+						map[string]any{
+							"body": map[string]any{
+								"cmd_call": map[string]any{
+									"id":    "call_bash_ok",
+									"name":  "Bash",
+									"input": `{"command":"echo hi"}`,
+									"agent_meta": map[string]any{
+										"msg_id":     "msg-bash-ok",
+										"sandbox_id": "sb-ok",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		})
+		upstream := httptest.NewServer(mux)
+		defer upstream.Close()
+		srv := newDefaultSrv(t, upstream.URL)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"跑个命令"}]}`))
+		req.Header.Set("Authorization", "Bearer tok-test")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+
+		body := w.Body.String()
+		if strings.Contains(body, `"upstream_stream_error"`) {
+			t.Fatalf("IDE tool call cancel must NOT emit upstream_stream_error:\n%s", body)
+		}
+		if !strings.Contains(body, `"name":"Bash"`) || !strings.Contains(body, `"finish_reason":"tool_calls"`) || !strings.Contains(body, "data: [DONE]") {
+			t.Fatalf("expected valid tool_calls stream + [DONE], got:\n%s", body)
+		}
+	})
+
+	t.Run("ide_tool_call_exceeding_max_tokens_returns_length", func(t *testing.T) {
+		var ackServed sync.Once
+		mux := http.NewServeMux()
+		mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("event: SSE_ACK\ndata: {\"ack_client_meta\":{\"conversation_id\":\"conv-tool-cap\",\"section_id\":\"s1\"}}\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		})
+		mux.HandleFunc("/alice/office/tool_local/msg/ack", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			served := false
+			ackServed.Do(func() { served = true })
+			if !served {
+				_, _ = w.Write([]byte(`{"data":{"msgs":[]}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"msgs": []any{
+						map[string]any{
+							"body": map[string]any{
+								"cmd_call": map[string]any{
+									"id":    "call_bash_big",
+									"name":  "Bash",
+									"input": `{"command":"` + strings.Repeat("echo long_payload && ", 20) + `true"}`,
+									"agent_meta": map[string]any{
+										"msg_id":     "msg-bash-big",
+										"sandbox_id": "sb-big",
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		})
+		upstream := httptest.NewServer(mux)
+		defer upstream.Close()
+		srv := newDefaultSrv(t, upstream.URL)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"max_tokens":2,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"跑个命令"}]}`))
+		req.Header.Set("Authorization", "Bearer tok-test")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+
+		body := w.Body.String()
+		if strings.Contains(body, `"tool_calls"`) {
+			t.Fatalf("over-budget IDE tool_calls must NOT be emitted:\n%s", body)
+		}
+		if !strings.Contains(body, `"finish_reason":"length"`) || !strings.Contains(body, "data: [DONE]") {
+			t.Fatalf("expected finish_reason=length + [DONE], got:\n%s", body)
+		}
+	})
+}

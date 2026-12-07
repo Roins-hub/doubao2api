@@ -390,18 +390,19 @@ func (s *Server) parseModelModifiers(rawModel string) modelModifiers {
 }
 
 type chatDispatchOpts struct {
-	displayModel string
-	baseModel    string
-	effort       string
-	thinkTag     bool
-	maxTokens    int
-	promptTokens int
-	includeUsage bool
-	tools        []doubao.ToolDef
-	toolChoice   string
-	started      time.Time
-	snap         *modelSnapshot
-	emit         func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account) (int, bool)
+	displayModel  string
+	baseModel     string
+	effort        string
+	thinkTag      bool
+	maxTokens     int
+	promptTokens  int
+	includeUsage  bool
+	tools         []doubao.ToolDef
+	toolChoice    string
+	started       time.Time
+	snap          *modelSnapshot
+	skipPostQuota bool
+	emit          func(w http.ResponseWriter, r *http.Request, body io.Reader, convKey string, acct config.Account, opt chatDispatchOpts) (int, bool)
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -845,16 +846,15 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.Cha
 
 	streamBody, quotaMsg := peekStreamForQuota(resp.Body)
 	if quotaMsg != "" {
-		cd := parseQuotaCooldown(quotaMsg, time.Now())
-		s.pool.NoteQuotaExhausted(acct.Name, cd, truncate(quotaMsg, 120))
-		s.pool.UnbindSticky(convKey)
-		s.deleteConv(convKey)
-		logf("quota_exhausted acct=%s cooldown=%s msg=%s", acct.Name, cd.Round(time.Minute), truncate(quotaMsg, 100))
-		return http.StatusTooManyRequests, true, fmt.Sprintf("账号 %s 额度已用完（%s）", acct.Name, truncate(quotaMsg, 80))
+		if s.applyQuotaDecision(ctx, acct, convKey, quotaMsg) {
+			return http.StatusTooManyRequests, true, fmt.Sprintf("账号 %s 额度已用完（%s）", acct.Name, truncate(quotaMsg, 80))
+		}
+		// 经可信额度接口确认仍有余量（或非官方横幅），按普通响应原样重放，不再在流结束后重复查表
+		opt.skipPostQuota = true
 	}
 
 	if opt.emit != nil {
-		code, rt := opt.emit(w, r, streamBody, convKey, acct)
+		code, rt := opt.emit(w, r, streamBody, convKey, acct, opt)
 		return code, rt, ""
 	}
 	if req.Stream {
@@ -1153,7 +1153,10 @@ streamDone:
 	if chars == 0 && len(toolCalls) == 0 && reasonStr == "" && !hitMaxTokens {
 		s.deleteConv(convKey)
 	}
-	postQuota := s.checkPostStreamQuota(acct, convKey, fullText)
+	postQuota := false
+	if !opt.skipPostQuota {
+		postQuota = s.checkPostStreamQuota(r.Context(), acct, convKey, fullText, reasonStr)
+	}
 	logf("ok acct=%s model=%s stream=true finish=%s latency=%s chars=%d", acct, opt.displayModel, finishReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
@@ -1298,7 +1301,10 @@ func (s *Server) wholeOut(w http.ResponseWriter, r *http.Request, body io.Reader
 	}
 	writeJSON(w, http.StatusOK, resp)
 	chars := utf8.RuneCountInString(text)
-	postQuota := s.checkPostStreamQuota(acct, convKey, rawText)
+	postQuota := false
+	if !opt.skipPostQuota {
+		postQuota = s.checkPostStreamQuota(r.Context(), acct, convKey, rawText, rawReason)
+	}
 	latMs := int(time.Since(opt.started) / time.Millisecond)
 	logf("ok acct=%s model=%s stream=false finish=%s latency=%s chars=%d", acct, opt.displayModel, finishReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)

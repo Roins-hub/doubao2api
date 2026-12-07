@@ -3,8 +3,10 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -206,5 +208,113 @@ func TestAgentBridgeIDEToolCallCancelsQuotaPeek(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, `"tool_calls"`) || !strings.Contains(body, `"name":"Bash"`) || !strings.Contains(body, `"finish_reason":"tool_calls"`) {
 		t.Fatalf("expected IDE Bash tool_calls, got: %s", body)
+	}
+}
+
+func TestAgentBridgeQuotaFailoverCancelsHungPoll(t *testing.T) {
+	ackStarted := make(chan struct{})
+	ackCanceled := make(chan struct{})
+	var startOnce, cancelOnce sync.Once
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/alice/office/tool_local/msg/ack", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		if strings.Contains(r.Header.Get("Cookie"), "sessionid=acct1") {
+			startOnce.Do(func() { close(ackStarted) })
+			// 模拟旧账号的轮询 HTTP 请求长时间挂起，直到请求上下文被取消才返回
+			<-r.Context().Done()
+			cancelOnce.Do(func() { close(ackCanceled) })
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"msgs":[]}}`))
+	})
+	mux.HandleFunc("/chat/completion", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		if fl != nil {
+			fl.Flush()
+		}
+		if strings.Contains(r.Header.Get("Cookie"), "sessionid=acct1") {
+			// 等待旧账号的 agentAck 请求确已发出并挂起，再返回额度耗尽提示
+			select {
+			case <-ackStarted:
+			case <-time.After(2 * time.Second):
+				t.Errorf("agentAck was not started before quota event")
+			}
+			_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: {\"text\":\"免费额度已用完，预计12月12日 20:30 恢复\"}\n\n"))
+			_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+			return
+		}
+		_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: {\"text\":\"切号后正常回复\"}\n\n"))
+		_, _ = w.Write([]byte("event: SSE_REPLY_END\ndata: {\"end_type\":1}\n\n"))
+	})
+
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("DOUBAO2API_KEYS", filepath.Join(tmp, "keys.json"))
+	t.Setenv("DOUBAO2API_USAGE", filepath.Join(tmp, "usage.jsonl"))
+	t.Setenv("DOUBAO2API_ACCOUNTS", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("DOUBAO2API_REQLOGS", filepath.Join(tmp, "request_logs.jsonl"))
+	t.Setenv("DOUBAO2API_POOL_STATE", filepath.Join(tmp, "pool_state.json"))
+
+	cfgMap := map[string]any{
+		"listen":   "127.0.0.1:0",
+		"api_keys": []string{"sk-test"},
+		"accounts": []map[string]any{
+			{"name": "acct1", "cookie": "sessionid=acct1", "device_id": "dev-1", "priority": 1},
+			{"name": "acct2", "cookie": "sessionid=acct2", "device_id": "dev-2", "priority": 2},
+		},
+		"default_model": "minimax-m4",
+		"work_mode":     map[string]any{"enabled": true},
+		"upstream": map[string]any{
+			"chat_url":          upstream.URL + "/chat/completion",
+			"heartbeat_seconds": 30,
+			"timeout_seconds":   10, // 若未取消 pollCtx，挂起的 agentAck 会拖慢整整 10 秒
+		},
+		"pool": map[string]any{"deterministic": true, "sticky_ttl": "1m"},
+	}
+	rawCfg, _ := json.Marshal(cfgMap)
+	cfgPath := filepath.Join(tmp, "config.json")
+	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
+		t.Fatalf("write cfg: %v", err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load cfg: %v", err)
+	}
+	srv := New(cfg)
+	srv.agentPeekTimeout = 2 * time.Second
+
+	start := time.Now()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"minimax-m4","stream":true,"messages":[{"role":"user","content":"你好"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-test")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	elapsed := time.Since(start)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 after failover, got %d body=%s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("X-Doubao-Account") != "acct2" {
+		t.Fatalf("expected failover to acct2, got %q", w.Header().Get("X-Doubao-Account"))
+	}
+	if !strings.Contains(w.Body.String(), "切号后正常回复") {
+		t.Fatalf("unexpected body:\n%s", w.Body.String())
+	}
+	select {
+	case <-ackCanceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected hung agentAck HTTP request to be canceled immediately on quota failover")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("failover took too long (%s), hung agentPoll was likely not canceled promptly", elapsed)
 	}
 }

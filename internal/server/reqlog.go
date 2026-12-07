@@ -155,8 +155,13 @@ func cleanConvDisplay(raw, endpoint string) string {
 	return raw
 }
 
-// formatConvLabel 把内部 conversationKey 转为可读的会话/来源标识。
+// formatConvLabel 把内部 conversationKey 转为可读的会话/来源标识（剥离租户隔离前缀 k:<id>|）。
 func formatConvLabel(convKey, endpoint string) string {
+	if strings.HasPrefix(convKey, "k:") {
+		if idx := strings.IndexByte(convKey, '|'); idx >= 0 {
+			convKey = convKey[idx+1:]
+		}
+	}
 	switch {
 	case strings.HasPrefix(convKey, "c:"):
 		return cleanConvDisplay(strings.TrimPrefix(convKey, "c:"), endpoint)

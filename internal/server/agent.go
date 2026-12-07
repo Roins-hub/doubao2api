@@ -104,6 +104,15 @@ func agentPut(key string, s *agentSession) {
 	}
 }
 
+func agentDelete(key string) {
+	if key == "" {
+		return
+	}
+	agentMu.Lock()
+	delete(agentSess, key)
+	agentMu.Unlock()
+}
+
 // upstreamOrigin 返回上游接口域名根地址（默认 https://www.doubao.com，测试可随 ChatURL 指向本地 mock）。
 func (s *Server) upstreamOrigin() string {
 	if raw := strings.TrimSpace(s.cfg.Upstream.ChatURL); raw != "" {
@@ -402,6 +411,9 @@ func (s *Server) agentPoll(ctx context.Context, acct config.Account, sess *agent
 		}
 		calls, err := s.agentAck(ctx, acct, ids)
 		if err != nil {
+			if ctx.Err() != nil {
+				return pendingCall{}, false
+			}
 			errs++
 			logf("agent_ack_err base=%d n=%d err=%v", base, errs, err)
 			if errs >= 5 {
@@ -457,10 +469,13 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	defer cancelPoll()
 	logf("agent_enter conv=%s stream=%v", convKey, req.Stream)
 
 	sess := agentGet(convKey)
-	if sess == nil {
+	if sess == nil || sess.Account != acct.Name {
+		// 首次建会话或切号重试时新建隔离的 agentSession，避免把旧账号的 SandboxID / Pending / NextSeq 带到新账号
 		sess = &agentSession{Account: acct.Name}
 	}
 	sess.mu.Lock()
@@ -490,12 +505,23 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	var pmu sync.Mutex
 	done := make(chan struct{})
 	pollDone := make(chan struct{})
+	var stopPollOnce sync.Once
+	stopPoll := func(cancelUpstream bool) {
+		stopPollOnce.Do(func() {
+			close(done)
+			cancelPoll()
+			if cancelUpstream {
+				cancel()
+			}
+		})
+		<-pollDone
+	}
 	go func() {
 		defer close(pollDone)
 		if uk == "" || acct.DeviceID == "" {
 			return
 		}
-		if p, ok := s.agentPoll(ctx, acct, sess, done); ok {
+		if p, ok := s.agentPoll(pollCtx, acct, sess, done); ok {
 			pmu.Lock()
 			pending = p
 			pmu.Unlock()
@@ -508,8 +534,8 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 		defer closer.Close()
 	}
 	if quotaMsg != "" {
-		close(done)
-		<-pollDone
+		stopPoll(true)
+		agentDelete(convKey)
 		cd := parseQuotaCooldown(quotaMsg, time.Now())
 		s.pool.NoteQuotaExhausted(acct.Name, cd, truncate(quotaMsg, 120))
 		s.pool.UnbindSticky(convKey)
@@ -555,6 +581,7 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	thinkOpened := false
 	convID := ""
 	sectionID := ""
+	var emittedText, emittedReason strings.Builder
 
 	closeThink := func() {
 		if thinkOpened {
@@ -567,14 +594,12 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	for {
 		select {
 		case <-r.Context().Done():
-			close(done)
-			<-pollDone
+			stopPoll(true)
 			logf("client_gone acct=%s elapsed=%s", acct.Name, time.Since(opt.started).Round(time.Millisecond))
 			return 0, false, ""
 		case <-ticker.C:
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
-				close(done)
-				<-pollDone
+				stopPoll(true)
 				return 0, false, ""
 			}
 			if fl != nil {
@@ -591,8 +616,10 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 				}
 				closeThink()
 				wrote = true
+				emittedText.WriteString(e.text)
 				writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.text}, nil, nil)
 			case evReason:
+				emittedReason.WriteString(e.text)
 				if opt.thinkTag {
 					if !thinkOpened {
 						thinkOpened = true
@@ -614,7 +641,7 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 				if e.brief != "" && !wrote && !sawRawText {
 					closeThink()
 					wrote = true
-					sk.final.WriteString(e.brief)
+					emittedText.WriteString(e.brief)
 					writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": e.brief}, nil, nil)
 				}
 			}
@@ -622,20 +649,20 @@ func (s *Server) forwardAgentWithTools(w http.ResponseWriter, r *http.Request, r
 	}
 
 finish:
-	close(done)
-	<-pollDone
+	stopPoll(false)
 	closeThink()
 
 	if convID != "" {
 		s.setConv(convKey, convID, sectionID, acct.Name)
 	}
-	s.checkPostStreamQuota(acct.Name, convKey, sk.final.String())
+	fullText := emittedText.String()
+	s.checkPostStreamQuota(acct.Name, convKey, fullText)
 
 	pmu.Lock()
 	pc := pending
 	pmu.Unlock()
 
-	chars := utf8.RuneCountInString(sk.final.String())
+	chars := utf8.RuneCountInString(fullText)
 	if pc.ToolCallID != "" {
 		sess.mu.Lock()
 		sess.Pending = append(sess.Pending, pc)
@@ -650,7 +677,7 @@ finish:
 		fin := "tool_calls"
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
 		if opt.includeUsage {
-			compTok := estimateTokens(sk.final.String() + sk.reason.String() + pc.Name + pc.Arguments())
+			compTok := estimateTokens(fullText + emittedReason.String() + pc.Name + pc.Arguments())
 			writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
 				"prompt_tokens":     opt.promptTokens,
 				"completion_tokens": compTok,
@@ -668,13 +695,13 @@ finish:
 		return http.StatusOK, false, ""
 	}
 
-	if !wrote && sk.final.Len() == 0 {
+	if !wrote && fullText == "" {
 		writeOpenAIChunk(w, fl, id, created, model, map[string]any{"content": "(空响应)"}, nil, nil)
 	}
 	fin := "stop"
 	writeOpenAIChunk(w, fl, id, created, model, map[string]any{}, &fin, nil)
 	if opt.includeUsage {
-		compTok := estimateTokens(sk.final.String() + sk.reason.String())
+		compTok := estimateTokens(fullText + emittedReason.String())
 		writeOpenAIChunk(w, fl, id, created, model, nil, nil, map[string]any{
 			"prompt_tokens":     opt.promptTokens,
 			"completion_tokens": compTok,

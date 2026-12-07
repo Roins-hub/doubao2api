@@ -257,7 +257,11 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		// 2) 业务接口：校验分发密钥
 		tok := bearerToken(r)
 		if k, ok := lookupKey(tok); ok {
-			next(w, r.WithContext(context.WithValue(r.Context(), ctxKeyID, k.ID)))
+			kid := strings.TrimSpace(k.ID)
+			if kid == "" {
+				kid = "h" + shortHash(k.Key)
+			}
+			next(w, r.WithContext(context.WithValue(r.Context(), ctxKeyID, kid)))
 			return
 		}
 		keyMu.RLock()
@@ -535,7 +539,7 @@ func (s *Server) dispatchChat(w http.ResponseWriter, r *http.Request, req *douba
 		snap = s.modelsSnapshot()
 	}
 	modelKey := snap.ResolveModel(opt.baseModel)
-	convKey := conversationKey(req, raw)
+	convKey := scopedConversationKey(apiKeyFrom(r.Context()), req, raw)
 	st := s.getConv(convKey)
 
 	useAgentBridge := s.shouldUseAgentBridge(req, opt)
@@ -881,6 +885,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 	sawRawText := false
 	thinkOpened := false
 	finishReason := "stop"
+	var emittedText, emittedReason strings.Builder
 	var toolFilter *doubao.ToolStreamFilter
 	if len(opt.tools) > 0 && opt.toolChoice != "none" {
 		toolFilter = doubao.NewToolStreamFilter(opt.tools, "call_")
@@ -915,10 +920,12 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 					rem, calls := toolFilter.Flush()
 					if rem != "" {
 						wrote = true
+						emittedText.WriteString(rem)
 						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": rem}, nil, nil)
 					}
 					toolCalls = calls
 				}
+				fullText := emittedText.String()
 				if len(toolCalls) > 0 {
 					for idx, tc := range toolCalls {
 						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{
@@ -934,12 +941,12 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 						}, nil, nil)
 					}
 					finishReason = "tool_calls"
-				} else if !wrote && sk.final.Len() == 0 {
+				} else if !wrote && fullText == "" {
 					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": "(空响应)"}, nil, nil)
 				}
 				writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{}, &finishReason, nil)
 				if opt.includeUsage {
-					compTok := estimateTokens(sk.final.String() + sk.reason.String() + toolCallsPayloadText(toolCalls))
+					compTok := estimateTokens(fullText + emittedReason.String() + toolCallsPayloadText(toolCalls))
 					writeOpenAIChunk(w, fl, id, created, opt.displayModel, nil, nil, map[string]any{
 						"prompt_tokens":     opt.promptTokens,
 						"completion_tokens": compTok,
@@ -950,11 +957,11 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 				if fl != nil {
 					fl.Flush()
 				}
-				chars := utf8.RuneCountInString(sk.final.String())
+				chars := utf8.RuneCountInString(fullText)
 				if chars == 0 && len(toolCalls) == 0 {
 					s.deleteConv(convKey)
 				}
-				s.checkPostStreamQuota(acct, convKey, sk.final.String())
+				s.checkPostStreamQuota(acct, convKey, fullText)
 				logf("ok acct=%s model=%s stream=true latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
 				latMs := int(time.Since(opt.started) / time.Millisecond)
 				s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, latMs)
@@ -973,9 +980,11 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 				if chunk != "" {
 					closeThink()
 					wrote = true
+					emittedText.WriteString(chunk)
 					writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": chunk}, nil, nil)
 				}
 			case evReason:
+				emittedReason.WriteString(e.text)
 				if opt.thinkTag {
 					if !thinkOpened {
 						thinkOpened = true
@@ -989,7 +998,6 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
 				if e.brief != "" && !wrote && !sawRawText {
-					sk.final.WriteString(e.brief)
 					chunk := e.brief
 					if toolFilter != nil {
 						chunk = toolFilter.Feed(chunk)
@@ -997,6 +1005,7 @@ func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reade
 					if chunk != "" {
 						closeThink()
 						wrote = true
+						emittedText.WriteString(chunk)
 						writeOpenAIChunk(w, fl, id, created, opt.displayModel, map[string]any{"content": chunk}, nil, nil)
 					}
 				}
@@ -1326,6 +1335,16 @@ func truncate(s string, n int) string {
 		n--
 	}
 	return s[:n] + "..."
+}
+
+// scopedConversationKey 按鉴权后的 API 密钥 ID 隔离会话状态与粘性选号，防止不同密钥复用彼此的上游会话。
+func scopedConversationKey(tenantID string, req *doubao.ChatRequest, raw []byte) string {
+	base := conversationKey(req, raw)
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		return base
+	}
+	return "k:" + tenantID + "|" + base
 }
 
 // conversationKey 会话键：metadata.conversation_id → user → 首条消息哈希。
